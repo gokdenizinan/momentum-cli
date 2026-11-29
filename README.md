@@ -1,6 +1,6 @@
 # momentum
 
-Your [Momentum Grids](https://momentumgrids.com) habits, focus timers and tasks, in the terminal.
+Your [Momentum Grids](https://momentumgrids.com) focus timer, habits and tasks, in the terminal.
 
 Start a timer for a tag, log today's habits, see your streaks and your whole
 year, and check off tasks without leaving your editor. Everything syncs with
@@ -33,52 +33,48 @@ click **Approve**. Your terminal is signed in a few seconds later.
 
 Prefer email and password? `momentum login --password`.
 
-## The interactive view
+One sign-in lasts: the terminal stays signed in as long as you use it at least
+once a year.
 
-Run `momentum` on its own:
+## The focus timer
+
+Run `momentum` on its own for a calm, full-window focus clock:
 
 ```
- Momentum Grids    1 Today  2 Grid  3 Focus  4 Tasks             Wed 18 Nov
- ─────────────────────────────────────────────────────────────────────────
- ● Problem set 4 · FIN 401                                          41:27
-   ████████████████░░░░  08:33 left
+  ╭──────────────────────────────────────────────────────────╮
+  │ ■ Momentum                                    Sun 29 Nov │
+  ╰──────────────────────────────────────────────────────────╯
 
- TODAY  3 of 6 done  ●●●○○○                  LAST 9 DAYS █▇█▇█▆██▄ 88%
-   HABIT        LAST 14 DAYS   STREAK  TODAY
-›✓ Water        ■■■■■■■■■■■■■■    23d  8 / 8 glasses  ████████
- ✓ Reading      ■■□■■■■■■■■■■■    11d  done
- ○ Run          ·■··■·□·■··■·□     2d  to do
- ❄ Guitar       ■■□■■■■■■■□■■❄     2d  frozen today
+                    ● FIN 401 · Problem set 4
+
+      ██████    ██          ██    ██████        (the clock fills
+          ██  ████    ██  ████    ██  ██         your window)
+      ██████    ██          ██    ██  ██
+      ██        ██    ██    ██    ██  ██
+      ██████  ██████      ██████  ██████
+
+      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━──────  3:50 left
+                    ● ● ◉ ○   round 3 of 4
+
+                Today  1h 41m focused · 4 sessions
+
+  space pause   s save   d discard   ? keys   q quit
 ```
-
-`■` done · `■` partly done · `□` missed · `❄` frozen · `·` not scheduled.
-
-Four tabs, switched with `1`–`4`:
-
-| Tab | What you see |
-| --- | --- |
-| 1 Today | Today's habits with their last 14 days and streaks, the running timer and a 9-day trend |
-| 2 Grid | A habit's whole year, with done days, rate, best run and monthly bars. Move to any day and press Enter to fix it |
-| 3 Focus | Your focus time for the last 7, 30 or 365 days, by day and by tag, plus recent sessions and CSV export |
-| 4 Tasks | Your Kairos tasks for today, tomorrow and later |
-
-Keys on Today:
 
 | Key | What it does |
 | --- | --- |
-| ↑ ↓ (or k j) | Move between habits |
-| Enter or Space | Mark done / undo, or add one step to a number habit |
-| + and − | Add or subtract a step |
-| g | The selected habit's last 16 weeks |
-| f | Focus mode: a big clock for the running timer, in rounds of four. Saving there (s) starts a 5-minute break, 15 after round 4; Space starts the next round |
 | t | Start a timer: type to find a tag, Enter, then minutes for a countdown (or Enter for none) |
-| p / s / d | Pause or resume, save, discard (asks first) |
+| Space or p | Pause or resume |
+| s | Save the timer and start a break: 5 minutes, 15 after round 4. Space starts the next round, d ends the break |
+| d | Discard the timer (asks first) |
+| n | Notifications on or off |
 | r | Refresh |
-| ? | All keys, including the other tabs |
+| ? | All keys |
 | q | Quit — your timer keeps running |
 
-When a countdown ends, you get a bell and, on a Mac, a notification
-(`MOMENTUM_NOTIFY=0` turns it off).
+When a countdown or a break ends, you get a bell and, on a Mac, a notification
+(`MOMENTUM_NOTIFY=0` turns it off). Habits, grids, focus history and tasks are
+single commands (below).
 
 ## Single commands
 

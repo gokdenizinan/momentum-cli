@@ -3,6 +3,8 @@
 
 The commands call the same /api/v1/mobile/ endpoints as the iOS app, so a timer
 started here appears in the app and on the web (one active timer per account).
+Run `momentum` or `momentum ui` for the interactive focus timer. Habits, focus
+history, and tasks are available as individual commands.
 Standard library only (Python 3.9+). Install with
 `brew install gokdenizinan/tap/momentum`, or link this file onto PATH as
 `momentum`. Then `momentum login` and `momentum`; see `momentum --help`.
@@ -17,6 +19,7 @@ import contextlib
 import csv
 import fcntl
 import getpass
+import http.client
 import json
 import os
 import platform
@@ -40,7 +43,7 @@ from urllib.request import Request, urlopen
 
 DEFAULT_BASE_URL = "https://momentumgrids.com"
 API_PREFIX = "/api/v1/mobile/"
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 CLIENT_VERSION = f"cli-{VERSION}"
 # Refresh early so a request never races the 15-minute access-token expiry.
 REFRESH_MARGIN = timedelta(seconds=60)
@@ -49,7 +52,7 @@ WATCH_POLL_SECONDS = 30
 UI_POLL_SECONDS = 60
 GET_STARTED = '''Get started:
   momentum login            sign in once (approve in your browser)
-  momentum                  open the interactive view
+  momentum                  open the interactive focus timer
   momentum start "FIN 401"  start a timer for a tag
   momentum log water +2     add 2 to a numeric habit'''
 
@@ -68,12 +71,15 @@ class APIError(CLIError):
 def urllib_transport(method, url, headers, body, *, timeout=20):
     request = Request(url, data=body, method=method, headers=headers)
     try:
-        with urlopen(request, timeout=timeout) as response:
-            return response.status, response.read()
-    except HTTPError as error:
-        return error.code, error.read()
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                return response.status, response.read()
+        except HTTPError as error:
+            return error.code, error.read()
     except URLError as error:
         raise CLIError(f"Could not reach {url}: {error.reason}") from error
+    except (OSError, http.client.HTTPException) as error:
+        raise CLIError(f"Could not reach {url}: {error}") from error
 
 
 def default_config_dir():
@@ -839,23 +845,6 @@ def today_counts(habits):
     return sum(bool(h["today"]["completed"]) for h in eligible), len(eligible)
 
 
-def sparkline(habits, *, ascii=False):
-    levels = "_.-=#" if ascii else "▁▂▃▄▅▆▇█"
-    totals = []
-    for offset in range(9, 0, -1):
-        codes = [(h.get("recent_days") or "")[-offset:-offset + 1 or None] for h in habits]
-        totals.append((codes.count("d"), sum(code in ("d", "p", "m", "-") for code in codes)))
-    cells = []
-    for done, total in totals:
-        if not total:
-            cells.append(" ")
-            continue
-        level = int(done / total * (4 if ascii else 8) + .5) - (0 if ascii else 1)
-        cells.append(levels[min(len(levels) - 1, max(0, level))])
-    done, total = map(sum, zip(*totals))
-    return "".join(cells), int(done / total * 100 + .5) if total else 0
-
-
 def today_mark(habit, *, ascii=False):
     today = habit["today"]
     if today["completed"]:
@@ -950,12 +939,12 @@ def cmd_today(client, args, out):
     if args.json:
         print_json({"done": done, "total": total, "habits": habits}, out)
         return
-    state = UIState(habits=eligible_habits(habits), ascii=use_ascii(out),
-                    monochrome=not ansi_enabled(out, args.color))
-    dots = ("#" * done + "o" * (total - done)) if state.ascii else ("●" * done + "○" * (total - done))
+    eligible = eligible_habits(habits)
+    ascii = use_ascii(out)
+    dots = ("#" * done + "o" * (total - done)) if ascii else ("●" * done + "○" * (total - done))
     lines = [(f" {datetime.now().strftime('%a %d %b')} · {done} of {total} done  {dots}", "title")]
-    lines += habit_rows(state, 99, len(state.habits), selected_detail=False, selection_marker=False)
-    excluded = [h for h in habits if h not in state.habits]
+    lines += habit_rows(eligible, 99, ascii=ascii, monochrome=not ansi_enabled(out, args.color))
+    excluded = [h for h in habits if h not in eligible]
     if excluded:
         lines.append(("   + " + " · ".join(f"{h['name']} ({habit_detail(h)})" for h in excluded), "secondary"))
     print_lines(lines, args, out)
@@ -1050,7 +1039,7 @@ def year_stats(habit, states):
             "best_run": best, "frozen": list(states.values()).count("f"), "months": months}
 
 
-def half_year_lines(states, year, half, *, cursor=None, ascii=False, monochrome=False):
+def half_year_lines(states, year, half, *, ascii=False, monochrome=False):
     first, last = date(year, half * 6 + 1, 1), date(year, half * 6 + 6, 30 if half == 0 else 31)
     monday = first - timedelta(days=first.weekday())
     weeks = (last - monday).days // 7 + 1
@@ -1066,7 +1055,7 @@ def half_year_lines(states, year, half, *, cursor=None, ascii=False, monochrome=
             day = monday + timedelta(days=week * 7 + weekday)
             code = states.get(day, " ") if first <= day <= last else " "
             glyph = day_glyph(code, ascii=ascii, monochrome=monochrome)
-            parts.append((glyph, "cursor" if day == cursor else DAY_STYLES.get(code)))
+            parts.append((glyph, DAY_STYLES.get(code)))
             if week < weeks - 1:
                 parts.append((" ", None))
         rows.append((StyledText(parts), "normal"))
@@ -1088,17 +1077,17 @@ def year_stat_lines(stats, streak=None, *, ascii=False):
     return lines
 
 
-def year_lines(habit, payload, today, *, cursor=None, width=100, height=32, ascii=False, monochrome=False):
+def year_lines(habit, payload, today, *, width=100, ascii=False, monochrome=False):
     year = payload["year"]
     states = year_states(habit, year, today)
     stats = year_stats(habit, states)
     streak = payload.get("streaks", {}).get(str(habit["id"])) if year == today.year else None
-    halves = [0, 1] if width >= 60 else [(cursor.month - 1) // 6 if cursor else (today.month - 1) // 6]
+    halves = [0, 1] if width >= 60 else [(today.month - 1) // 6]
     grids = []
     for half in halves:
         if grids:
             grids.append(("", "normal"))
-        grids += half_year_lines(states, year, half, cursor=cursor, ascii=ascii, monochrome=monochrome)
+        grids += half_year_lines(states, year, half, ascii=ascii, monochrome=monochrome)
     if width >= 96:
         panel = year_stat_lines(stats, streak, ascii=ascii)
         lines = []
@@ -1107,34 +1096,9 @@ def year_lines(habit, payload, today, *, cursor=None, width=100, height=32, asci
             right, style = panel[index] if index < len(panel) else ("", "normal")
             lines.append((StyledText([(left, None), (" " * max(1, 61 - display_width(left)), None), (right, style)]), "normal"))
         return lines
-    # A 40-column terminal pans to the cursor's week; one-shot output uses a
-    # full-width grid so no part of the year is lost to clipping.
-    if cursor and width < 60:
-        half = halves[0]
-        first = date(year, half * 6 + 1, 1)
-        monday = first - timedelta(days=first.weekday())
-        visible_weeks = max(1, (width - 5) // 2)
-        cursor_week = (cursor - monday).days // 7
-        start_week = max(0, cursor_week - visible_weeks + 1)
-        panned = []
-        for text, style in grids:
-            left = cell_slice(text, 0, 4)
-            # Preserve day styles and cursor spans through horizontal panning.
-            sliced = str.__new__(StyledText, left + cell_slice(text, 4 + start_week * 2, 4 + (start_week + visible_weeks) * 2))
-            sliced.spans = [(4 + offset - (4 + start_week * 2), fragment, color)
-                            for offset, fragment, color in getattr(text, "spans", [])
-                            if 4 + start_week * 2 <= offset < 4 + (start_week + visible_weeks) * 2]
-            panned.append((sliced, style))
-        grids = panned
     summary = f" {stats['done']}/{stats['eligible']} done · {stats['rate']}%"
     detail = (f" Streak {streak} · " if streak is not None else " ") + f"best {stats['best_run']} · frozen {stats['frozen']}"
     return grids + [(summary, "gold"), (detail, "secondary")]
-
-
-def set_history_day(client, habit, day, *, value=None):
-    entry = next((e for e in habit["entries"] if e["date"] == day.isoformat()), {})
-    body = {"completed": not entry.get("completed", False)} if habit["habit_type"] == "binary" else {"value": str(value)}
-    return client.call("PUT", f"habits/{habit['id']}/entries/{day.isoformat()}/", body)
 
 
 def cmd_year(client, args, out):
@@ -1547,10 +1511,9 @@ def completed_today(client, today):
 class UIState:
     """Plain presentation data; monotonic timestamps keep the local clock steady."""
 
-    habits: list = field(default_factory=list)
     timer: dict | None = None
-    selection: int = 0
     status: str = ""
+    status_error: bool = False
     now: float = 0
     timer_fetched_at: float = 0
     date: datetime = field(default_factory=lambda: datetime.now().astimezone())
@@ -1561,29 +1524,12 @@ class UIState:
     pending_tag: dict | None = None
     minutes: str = ""
     pending_discard: dict | None = None
-    discard_prompt: str = ""
-    discard_return: str | None = None
+    discard_elapsed: int = 0
     ascii: bool = field(default_factory=use_ascii)
-    monochrome: bool = field(default_factory=lambda: "NO_COLOR" in os.environ)
     completed_sessions: list = field(default_factory=list)
-    completed_date: object = None
+    completed_date: date | None = None
     focus_break: dict | None = None
     notify: bool = field(default_factory=lambda: os.environ.get("MOMENTUM_NOTIFY") != "0")
-    tab: int = 1
-    loaded_tabs: set = field(default_factory=lambda: {1})
-    year: int = field(default_factory=lambda: datetime.now().year)
-    years: dict = field(default_factory=dict)
-    grid_selection: int = 0
-    grid_cursor: date = field(default_factory=lambda: datetime.now().date())
-    focus_days: int = 7
-    focus_windows: dict = field(default_factory=dict)
-    tasks_payload: dict | None = None
-    task_selection: int = 0
-    input_text: str = ""
-    input_destination: int = 0
-    pending_edit: tuple | None = None
-    pending_task: dict | None = None
-    capture_id: str | None = None
 
 
 class UIApp:
@@ -1593,18 +1539,39 @@ class UIApp:
         self.state = UIState()
         self.last_refresh = -UI_POLL_SECONDS
         self.quit = False
-        self.last_focus_refresh = -UI_POLL_SECONDS
         self.notified = set()
 
-    def refresh_focus(self):
-        self.last_focus_refresh = time.monotonic()
+    def feedback(self, message, *, error=False):
+        self.state.status = message
+        self.state.status_error = error
+
+    def set_timer(self, timer):
+        state = self.state
+        state.timer = timer
+        state.timer_fetched_at = state.now = time.monotonic()
+        if timer:
+            state.focus_break = None
+
+    def refresh(self, message=None):
+        """Keep the last good data on failure and throttle even failed polls."""
+        state = self.state
+        errors = []
         try:
-            today = datetime.now().date()
-            sessions = completed_today(self.client, today)
-            self.state.completed_sessions = sessions
-            self.state.completed_date = today
+            self.set_timer(active_timer(self.client))
         except CLIError as error:
-            self.state.status = str(error)
+            errors.append(str(error))
+        today = datetime.now().astimezone().date()
+        try:
+            state.completed_sessions = completed_today(self.client, today)
+            state.completed_date = today
+        except CLIError as error:
+            errors.append(str(error))
+        self.last_refresh = state.now = time.monotonic()
+        state.date = datetime.now().astimezone()
+        if errors:
+            self.feedback(" · ".join(dict.fromkeys(errors)), error=True)
+        elif message is not None or state.status_error:
+            self.feedback(message or "")
 
     def check_done(self):
         state = self.state
@@ -1625,117 +1592,32 @@ class UIApp:
     def begin_focus_break(self, saved):
         state = self.state
         saved_round = focus_round(state)
-        started = time.monotonic()
-        state.timer = None
-        state.timer_fetched_at = started
+        self.set_timer(None)
         state.focus_break = {
-            "started": started, "seconds": break_minutes(saved_round) * 60,
+            "started": state.now, "seconds": break_minutes(saved_round) * 60,
             "saved_round": saved_round, "next_round": saved_round % 4 + 1,
             "association": {key: saved["association"][key] for key in ("kind", "id", "name")},
             "name": saved["name"], "target_seconds": saved.get("target_duration_seconds"),
             "notified": False,
         }
-        if state.completed_date == state.date.date():
-            state.completed_sessions.append(saved)
-        for window in state.focus_windows.values():
-            window["sessions"].insert(0, saved)
-        state.status = f"Saved {timer_title(saved)}"
+        if state.completed_date != state.date.date():
+            state.completed_date = state.date.date()
+            state.completed_sessions = []
+        state.completed_sessions.append(saved)
+        self.feedback(f"Saved {focus_title(saved, default='Untitled timer')}")
 
     def start_focus_round(self):
-        state = self.state
-        rest = state.focus_break
+        rest = self.state.focus_break
         association = rest["association"]
         target = rest["target_seconds"]
         session = start_timer(self.client,
                               tag=association if association["kind"] == "tag" else None,
                               habit=association if association["kind"] == "habit" else None,
                               name=rest["name"] or None, minutes=target / 60 if target else None)
-        state.timer, state.timer_fetched_at = session, time.monotonic()
-        state.focus_break = None
-        state.status = f"Started round {rest['next_round']} · {timer_title(session)}"
+        self.set_timer(session)
+        title = focus_title(session, default="Untitled timer")
+        self.feedback(f"Started round {rest['next_round']} · {title}")
 
-    def refresh(self, message=None):
-        """Keep the last good data on failure and throttle even failed polls."""
-        state = self.state
-        errors = []
-        try:
-            state.timer = active_timer(self.client)
-            state.timer_fetched_at = time.monotonic()
-            if state.timer:
-                state.focus_break = None
-        except CLIError as error:
-            errors.append(str(error))
-        try:
-            if state.tab != 1:
-                if state.tab == 4:
-                    self.refresh_tasks()
-                self.last_refresh = state.now = time.monotonic()
-                state.date = datetime.now().astimezone()
-                if state.overlay == "focus" and state.now - self.last_focus_refresh >= UI_POLL_SECONDS:
-                    self.refresh_focus()
-                if message is not None:
-                    state.status = message
-                if errors:
-                    state.status = " · ".join(errors)
-                return
-            selected_id = (
-                state.habits[state.selection]["id"]
-                if 0 <= state.selection < len(state.habits) else None
-            )
-            state.habits = today_habits(self.client)
-            state.selection = next(
-                (i for i, habit in enumerate(state.habits) if habit["id"] == selected_id),
-                min(state.selection, max(0, len(state.habits) - 1)),
-            )
-        except CLIError as error:
-            errors.append(str(error))
-        self.last_refresh = state.now = time.monotonic()
-        state.date = datetime.now().astimezone()
-        if state.overlay == "focus" and state.now - self.last_focus_refresh >= UI_POLL_SECONDS:
-            self.refresh_focus()
-        if errors:
-            state.status = " · ".join(dict.fromkeys(([message] if message else []) + errors))
-        elif message is not None:
-            state.status = message
-
-    def refresh_year(self, *, force=False):
-        state = self.state
-        if force or state.year not in state.years:
-            payload = fetch_year(self.client, state.year)
-            old = grid_habit(state)
-            state.years[state.year] = payload
-            state.grid_selection = next((i for i, h in enumerate(payload["habits"]) if old and h["id"] == old["id"]),
-                                        min(state.grid_selection, max(0, len(payload["habits"]) - 1)))
-
-    def refresh_stats(self, *, force=False):
-        state = self.state
-        if force or state.focus_days not in state.focus_windows:
-            sessions, capped = focus_history(self.client, state.date.date(), state.focus_days * 2)
-            state.focus_windows[state.focus_days] = {"sessions": sessions, "capped": capped}
-            if capped:
-                state.status = "History capped at 20 pages (2000 sessions)"
-
-    def refresh_tasks(self):
-        state = self.state
-        selected = selected_task(state)
-        state.tasks_payload = self.client.call("GET", "kairos/")
-        tasks = visible_tasks(state)
-        state.task_selection = next((i for i, t in enumerate(tasks) if selected and t["id"] == selected["id"]),
-                                    min(state.task_selection, max(0, len(tasks) - 1)))
-
-    def open_tab(self, tab):
-        state = self.state
-        state.tab, state.overlay, state.status = tab, None, ""
-        state.date = datetime.now().astimezone()
-        if tab == 1 and tab not in state.loaded_tabs:
-            self.refresh()
-        elif tab == 2:
-            self.refresh_year()
-        elif tab == 3:
-            self.refresh_stats()
-        elif tab == 4 and tab not in state.loaded_tabs:
-            self.refresh_tasks()
-        state.loaded_tabs.add(tab)
 
 def display_width(text):
     """Terminal cells, including wide emoji/CJK and zero-width combining marks."""
@@ -1779,12 +1661,6 @@ def cell_slice(text, start, end):
             result += char
         offset += size
     return result
-
-
-def columns(left, right, width):
-    right = clip(right, width)
-    left = clip(left, max(0, width - display_width(right) - 2))
-    return left + " " * max(0, width - display_width(left + right)) + right
 
 
 def progress_bar(value, target, width=8, *, ascii=False):
@@ -1840,83 +1716,28 @@ def habit_layout(habits, width, *, ascii=False):
     return labels, details, name_width, detail_width, strip_width, bar_width, streak_width
 
 
-def habit_rows(state, width, count, *, selected_detail=True, selection_marker=True):
-    if count <= 0:
-        return []
-    if not state.habits:
-        return [(" No habits yet. Add habits in the app.", "secondary")][:count]
-    labels, details, name_width, detail_width, strip_width, bar_width, streak_width = habit_layout(state.habits, width, ascii=state.ascii)
-    selection = min(max(0, state.selection), len(state.habits) - 1)
-    show_detail = selected_detail and count >= 2
-    capacity = max(1, count - int(show_detail))
-    start = max(0, selection - capacity + 1)
+def habit_rows(habits, width, *, ascii=False, monochrome=False):
+    labels, details, name_width, detail_width, strip_width, bar_width, streak_width = habit_layout(habits, width, ascii=ascii)
     lines = []
-    for index in range(start, min(len(state.habits), start + capacity)):
-        habit = state.habits[index]
-        selected = index == selection
-        name = clip(labels[index], name_width)
-        mark, mark_style = today_mark(habit, ascii=state.ascii)
-        label = ((">" if state.ascii else "›") if selected and selection_marker else " ") + mark + " " + name
-        if selected and selection_marker:
-            parts = [(label, "selected")]
-        else:
-            parts = [(label[:1], "accent"), (mark + " ", mark_style), (name, None)]
-        parts.append((" " * (name_width - display_width(name) + 2), None))
+    for habit, label, detail in zip(habits, labels, details):
+        name = clip(label, name_width)
+        mark, mark_style = today_mark(habit, ascii=ascii)
+        parts = [(" ", "accent"), (mark + " ", mark_style), (name, None),
+                 (" " * (name_width - display_width(name) + 2), None)]
         if strip_width:
-            strip = history_strip(habit, ascii=state.ascii, monochrome=state.monochrome)
+            strip = history_strip(habit, ascii=ascii, monochrome=monochrome)
             parts += [(strip, None), (" " * (16 - display_width(strip)), None)]
         if streak_width:
             streak = habit.get("streak") or 0
-            parts.append(((f"{streak}d" if streak else "-" if state.ascii else "–").rjust(5) + "  ", "gold" if streak >= 7 else "secondary"))
-        parts.append((clip(details[index], detail_width), mark_style))
+            parts.append(((f"{streak}d" if streak else "-" if ascii else "–").rjust(5) + "  ", "gold" if streak >= 7 else "secondary"))
+        detail = clip(detail, detail_width)
+        parts.append((detail, mark_style))
         if bar_width and habit["habit_type"] == "numeric":
-            parts.append((" " * (detail_width - display_width(clip(details[index], detail_width)) + 2) +
-                          progress_bar(habit["today"]["value"], habit["target_value"], ascii=state.ascii), mark_style))
-        line = StyledText(parts)
+            parts.append((" " * (detail_width - display_width(detail) + 2) +
+                          progress_bar(habit["today"]["value"], habit["target_value"], ascii=ascii), mark_style))
         style = "secondary" if habit["today"]["frozen"] or not habit["today"]["scheduled"] else "normal"
-        lines.append((line, style))
-        if selected and show_detail:
-            done, eligible, _ = history_counts(habit)
-            lines.append((f"    {done} of {eligible} days in the last 16 weeks · g opens the grid", "secondary"))
+        lines.append((StyledText(parts), style))
     return lines
-
-
-def wrap_hints(hints, width, separator="  "):
-    lines = []
-    current = ""
-    for hint in hints:
-        candidate = current + (separator if current else "") + hint
-        if current and display_width(candidate) > width:
-            lines.append(current)
-            current = hint
-        else:
-            current = candidate
-    return lines + ([current] if current else [])
-
-
-HELP_LINES = [
-    "1 Today · 2 Grid · 3 Focus · 4 Tasks",
-    "Esc  Back to Today (cancel a prompt)",
-    "↑/↓ or k/j  Move between habits",
-    "Enter/Space  Toggle done or add a step",
-    "+/=  Mark done or add a quick step",
-    "-/_  Clear or subtract a quick step",
-    "t  Choose a tag and optional countdown",
-    "Picker: type to filter, ↑/↓ to move,",
-    "Enter to choose, Esc to cancel.",
-    "Countdown: digits, Backspace, Enter.",
-    "p  Pause or resume the timer",
-    "s  Save the timer",
-    "d  Discard: y confirms, N keeps it",
-    "g  Selected habit's 16-week grid",
-    "f  Focus clock or break · Esc/f back",
-    "Focus Space/p  Pause or resume · s saves and starts a break",
-    "Break Space/p  Start next round · d ends the break",
-    "n  Toggle notifications in focus mode",
-    "r  Refresh from the server",
-    "?  Show help; any key closes it",
-    "q/Ctrl-C  Quit; timer keeps running",
-]
 
 
 PIXEL_FONT = {
@@ -1936,7 +1757,7 @@ PIXEL_FONT = {
 
 def big_clock(text, width, height, *, ascii=False):
     pixels = [".".join(PIXEL_FONT[char][row] for char in text) for row in range(5)]
-    for horizontal, vertical in ((8, 4), (6, 3), (4, 2), (2, 1)):
+    for horizontal, vertical in ((10, 5), (8, 4), (6, 3), (4, 2), (2, 1)):
         if len(pixels[0]) * horizontal <= width and 5 * vertical <= height:
             rows = []
             for row in pixels:
@@ -1960,179 +1781,14 @@ def break_elapsed(state):
     return min(rest["seconds"], max(0, int(state.now - rest["started"])))
 
 
-def focus_totals(state):
-    sessions = state.completed_sessions if state.completed_date == state.date.date() else []
-    sessions = [(s, s["duration_seconds"]) for s in sessions]
-    if state.timer:
-        sessions.append((state.timer, ui_elapsed(state)))
-    tags = {}
-    for session, seconds in sessions:
-        association = session["association"]
-        if association["kind"] == "tag":
-            name = association["name"]
-            tags[name] = tags.get(name, 0) + seconds
-    return sum(seconds for _, seconds in sessions), len(sessions), sorted(tags.items(), key=lambda pair: (-pair[1], pair[0]))[:3]
-
-
-def focus_today_lines(state, width, current_tag):
-    total, count, tags = focus_totals(state)
-    stats = [(StyledText([(" TODAY  ", "secondary_bold"), (short_duration(total), "normal_bold"),
-                         (f" focused · {count} session{'' if count == 1 else 's'}", "secondary")]), "normal")]
-    if not tags:
-        return stats
-    longest = max(1, tags[0][1])
-    duration_width = max(5, max(len(short_duration(seconds)) for _, seconds in tags))
-    name_width = min(12, max(0, width - duration_width - 7))
-    bar_width = min(30, max(0, width - name_width - duration_width - 7))
-    for tag, seconds in sorted(tags, key=lambda item: item[0] != current_tag):
-        name = clip(ascii_line(tag) if state.ascii else tag, name_width)
-        bar = ("#" if state.ascii else "█") * round(seconds / longest * bar_width)
-        duration = short_duration(seconds).rjust(duration_width)
-        parts = [("   " + name + " " * (name_width - display_width(name) + 2), "normal"),
-                 (bar, "accent" if tag == current_tag else "partial"),
-                 (" " * (bar_width - len(bar) + 2) + duration, "normal")]
-        stats.append((StyledText(parts), "normal"))
-    return stats
-
-
-def focus_footer(state, width):
-    space = "Space" if state.ascii else "␣"
-    notify = f"notify: {'on' if state.notify else 'off'}"
-    quit_label = "quit"
-    if state.focus_break:
-        hints = [(space, f"start round {state.focus_break['next_round']}"), ("d", "end break"), ("n", notify)]
-    elif state.timer:
-        action = "pause" if state.timer["status"] == "running" else "resume"
-        hints = [(space, action), ("s", "save"), ("d", "discard"), ("n", notify)]
-        if width >= len(" q  quit, timer keeps running"):
-            quit_label = "quit, timer keeps running"
-    else:
-        hints = [("n", notify)]
-    hints += [("esc", "back"), ("q", quit_label)]
-    rows, parts, used = [], [], 0
-    for key, label in hints:
-        keycap, label = f" {key} ", f" {label}"
-        pair_width = display_width(keycap + label)
-        if pair_width > width:
-            continue
-        if used and used + pair_width + 2 > width:
-            rows.append((StyledText(parts), "normal"))
-            parts, used = [], 0
-        if used:
-            parts.append(("  ", None))
-            used += 2
-        parts += [(keycap, "key"), (label, "secondary")]
-        used += pair_width
-    if parts:
-        rows.append((StyledText(parts), "normal"))
-    return rows
-
-
-def focus_lines(state, width, height):
-    header = tab_top(state, width, active_tab=3)
-    rule = ("─" * width, "secondary")
-    footer = focus_footer(state, width)
-    timer, rest = state.timer, state.focus_break
-
-    def centered(line, style):
-        line = clip(ascii_line(line) if state.ascii else line, width)
-        pad = " " * ((width - display_width(line)) // 2)
-        return (StyledText([(pad, None), (line, None)]) if getattr(line, "spans", None) else pad + line, style)
-
-    message = [centered(state.status, "accent")] if state.status else []
-    if not timer and not rest:
-        return (header + [(" No timer running · press t to start one", "secondary")] + message + [rule] + footer)[:height]
-
-    if rest:
-        elapsed, target = break_elapsed(state), rest["seconds"]
-        tone = "rest"
-        badge = "● BREAK OVER" if elapsed >= target else "● BREAK"
-        association, name = rest["association"], rest["name"]
-        round_label = f"BREAK · next: round {rest['next_round']} of 4"
-        round_note, done_rounds, current_round = "", rest["saved_round"], None
-    else:
-        elapsed, target = ui_elapsed(state), timer.get("target_duration_seconds")
-        association, name = timer["association"], timer["name"]
-        if target and elapsed >= target:
-            badge, tone = "● TIME'S UP", "gold"
-        elif timer["status"] == "paused":
-            badge, tone = "❚❚ PAUSED", "accent"
-        else:
-            badge, tone = "● RUNNING", "accent"
-        current_round = focus_round(state)
-        round_label = f"ROUND {current_round} OF 4"
-        round_note = f"then a {break_minutes(current_round)}-minute break"
-        done_rounds = current_round - 1
-
-    status_labels = [(badge, tone)]
-    if association["name"]:
-        status_labels.append((("next: " if rest else "") + association["name"], "normal_bold"))
-    if name:
-        status_labels.append((("next: " if rest and not association["name"] else "") + name, "normal"))
-    status_width = sum(display_width(ascii_line(text) if state.ascii else text) for text, _ in status_labels)
-    separator = "  ·  " if status_width + 5 * (len(status_labels) - 1) <= width else " · "
-    status_parts = [status_labels[0]]
-    for part in status_labels[1:]:
-        status_parts += [(separator, "secondary"), part]
-    status = centered(StyledText(status_parts), "normal")
-
-    gap = "   " if width >= 60 else " "
-    round_parts = [(round_label, "secondary_bold"), (gap, None)]
-    for number in range(1, 5):
-        if number > 1 and width >= 60:
-            round_parts.append((" ", None))
-        if number <= done_rounds:
-            round_parts.append(("●", "gold"))
-        elif number == current_round:
-            round_parts.append(("◉", "accent"))
-        else:
-            round_parts.append(("○", "secondary"))
-    rounds = StyledText(round_parts)
-    round_rows = []
-    if round_note and display_width(rounds + gap + round_note) <= width:
-        rounds = StyledText([(rounds, None), (gap + round_note, "secondary")])
-    elif round_note:
-        round_rows.append(centered(round_note, "secondary"))
-    round_rows.insert(0, centered(rounds, "normal"))
-
-    timing = []
-    if target:
-        percent = min(100, int(elapsed / target * 100))
-        bar = progress_bar(elapsed, target, min(56, max(0, width - 8)), ascii=state.ascii)
-        remaining = f"{clock(target - elapsed)} left of {clock(target)}"
-        if elapsed >= target:
-            remaining = f"Press space to start round {rest['next_round']}" if rest else "Time's up · press s to save"
-        timing = [centered(StyledText([(bar, tone), (f"  {percent}%", "normal_bold")]), "normal"),
-                  centered(remaining, tone if elapsed >= target else "secondary")]
-
-    current_tag = association["name"] if association["kind"] == "tag" and not rest else None
-    stats = focus_today_lines(state, width, current_tag)
-    details = timing + round_rows + message
-    available = height - len(header) - 1 - len(details) - len(stats) - len(footer) - 2
-    if available < 1:
-        # Retain the clock, status and whole key pairs on short terminals.
-        compact_header = header[:1] if height < len(header) + 2 else header
-        primary = compact_header + [status, centered(clock(elapsed), tone)] + details
-        remaining_rows = max(0, height - len(primary))
-        footer = footer[:remaining_rows]
-        return (primary + stats[:remaining_rows - len(footer)] + footer)[:height]
-
-    clock_rows = [centered(line, tone) for line in big_clock(clock(elapsed), width, available, ascii=state.ascii)]
-    blank = ("", "normal")
-    spacing = [blank] if height >= 24 and available - len(clock_rows) >= 6 else []
-    lines = header + spacing * 2 + [status] + spacing + clock_rows
-    if timing:
-        lines += spacing + timing
-    lines += spacing + round_rows + message
-    bottom = [rule] + stats + spacing + [rule] + footer
-    return lines + [blank] * (height - len(lines) - len(bottom)) + bottom
-
-
-def ascii_line(line):
+def ascii_line(line, *, timer_ui=False):
     table = str.maketrans({"·": ".", "─": "-", "↑": "^", "↓": "v", "⏎": "Enter",
                            "−": "-", "±": "+/-", "…": "~", "●": "*", "❚": "|",
                            "○": "o", "◉": "@", "✓": "x", "⇥": "Tab", "←": "<", "→": ">",
                            "▲": "^", "▼": "v", "›": ">"})
+    if timer_ui:
+        table.update(str.maketrans({"■": "#", "━": "=", "█": "#", "▌": "|", "│": "|",
+                                    "╭": "+", "╮": "+", "╰": "+", "╯": "+"}))
     convert = lambda text: str(text).translate(table).encode("ascii", "replace").decode("ascii")
     if not getattr(line, "spans", None):
         return convert(line)
@@ -2145,670 +1801,376 @@ def ascii_line(line):
     return StyledText(parts)
 
 
-def tab_header(state, width, active_tab):
-    parts = [(" Momentum Grids   ", "title")]
-    for number, name in enumerate(("Today", "Grid", "Focus", "Tasks"), 1):
-        parts += [(f"{number} {name}", "tab_active" if active_tab == number else "secondary"), ("  ", None)]
-    full = StyledText(parts)
-    if display_width(full) + 13 <= width:
-        return StyledText([(full, None), (" " * (width - display_width(full) - 10) + state.date.strftime("%a %d %b"), "secondary")])
-    return full
+HELP_LINES = (
+    ("t", "start"),
+    ("space/p", "pause/resume"),
+    ("s", "save and start a break"),
+    ("d", "discard / end break"),
+    ("n", "notifications on/off ({notify})"),
+    ("r", "refresh"),
+    ("q/Ctrl-C", "quit, timer keeps running"),
+)
 
 
-def tab_top(state, width, *, active_tab=None):
-    active_tab = state.tab if active_tab is None else active_tab
-    if width < 60:
-        parts = []
-        for n, name in enumerate(("Today", "Grid", "Focus", "Tasks"), 1):
-            parts += [(f"{n} {name}", "tab_active" if n == active_tab else "secondary"), (" ", None)]
-        return [(columns(" Momentum Grids", state.date.strftime("%a %d %b"), width), "title"), (StyledText(parts), "normal")]
-    return [(tab_header(state, width, active_tab), "normal"), ("─" * width, "secondary")]
+def focus_title(timer, *, default=""):
+    association = timer["association"]
+    tag = association["name"] if association["kind"] != "none" else None
+    return " · ".join(part for part in (tag, timer["name"]) if part) or default
 
 
-def grid_habit(state):
-    habits = state.years.get(state.year, {}).get("habits", [])
-    return habits[min(state.grid_selection, len(habits) - 1)] if habits else None
+def focus_totals(state):
+    sessions = state.completed_sessions if state.completed_date == state.date.date() else []
+    return sum(session["duration_seconds"] for session in sessions) + ui_elapsed(state), len(sessions) + bool(state.timer)
 
 
-def grid_status(state):
-    habit = grid_habit(state)
-    if not habit:
-        return "No habits in this year"
-    day = state.grid_cursor
-    code = year_states(habit, state.year, state.date.date()).get(day, " ")
-    label = {"d": "done", "p": "partial", "m": "missed", "f": "frozen", "o": "not scheduled", "-": "open", " ": "future"}[code]
-    action = "Enter sets value" if habit["habit_type"] == "numeric" else "Enter clears" if code == "d" else "Enter marks done"
-    return f"{day.strftime('%a %-d %b')} · {label} · " + ("future dates cannot be edited" if day > state.date.date() else action)
+def ui_text(state, line, width):
+    if state.ascii:
+        return ascii_line(clip(ascii_line(line, timer_ui=True), width), timer_ui=True)
+    return clip(line, width)
 
 
-def grid_tab_lines(state, width, height, *, footer=None):
-    lines = tab_top(state, width)
-    habit = grid_habit(state)
-    payload = state.years.get(state.year, {})
-    switcher = f" {state.year}  " + (habit["name"] if habit else "No habits")
-    lines += [(switcher, "title"), (" ⇥/shift-⇥ habit · ←→ at an edge", "secondary")]
-    if habit:
-        # Render thresholds refer to physical terminal columns, before the
-        # reserved final column is removed.
-        lines += year_lines(habit, payload, state.date.date(), cursor=state.grid_cursor,
-                            width=width + 1, height=height, ascii=state.ascii, monochrome=state.monochrome)
-    if footer is None:
-        footer = [(state.status or grid_status(state), "accent"),
-                  ("arrows day · Enter edit", "secondary"),
-                  ("[ previous year · " + ("] next year · " if payload.get("can_go_to_next_year") else "") + "r refresh · Esc back · q quit", "secondary")]
-        if height < 20:
-            footer = footer[:1] + [("Tab · arrows · Enter · [ ] · r · Esc/q", "secondary")]
-    return lines[:max(0, height - len(footer))] + [("", "normal")] * max(0, height - len(lines) - len(footer)) + footer
+def centered(state, line, width, style="normal"):
+    line = ui_text(state, line, width)
+    padding = " " * ((width - display_width(line)) // 2)
+    return StyledText([(padding, None), (line, None)]), style
 
 
-def focus_tab_lines(state, width, height):
-    history = state.focus_windows.get(state.focus_days, {})
-    sessions = history.get("sessions", [])
-    summary = focus_summary(sessions, state.date.date(), state.focus_days, timer=state.timer, elapsed=ui_elapsed(state))
-    delta = summary["delta_seconds"]
-    heading = f" LAST {state.focus_days} DAYS {short_duration(summary['total_seconds'])} focused"
-    comparison = f" {'▲' if delta >= 0 else '▼'} {short_duration(abs(delta))} vs the {state.focus_days} days before"
-    lines = tab_top(state, width) + [(heading + (comparison if width >= 75 else ""), "title")]
-    if width < 75:
-        lines.append((comparison, "secondary"))
-    chart_rows = 8 if height >= 28 else 2
-    lines += focus_chart(summary, width, rows=chart_rows, ascii=state.ascii)
-    lines.append((" BY TAG", "title"))
-    max_tags = max(1, height - len(lines) - 8) if height >= 28 else 1
-    for tag in summary["tags"][:max_tags]:
-        right = f"{short_duration(tag['seconds'])} {tag['percent']}%"
-        name_width = min(20, max(4, width - len(right) - 5))
-        name = clip(ascii_line(tag["name"]) if state.ascii else tag["name"], name_width)
-        parts = [(" " + name + " " * (name_width - display_width(name)), "normal")]
-        bar_width = min(30, max(0, width - name_width - len(right) - 5))
-        parts += [(" " + progress_bar(tag["seconds"], max(1, summary["total_seconds"]), bar_width, ascii=state.ascii), "secondary"),
-                  (" " + right, "normal")]
-        lines.append((StyledText(parts), "normal"))
-    if not summary["tags"]:
-        lines.append((" No completed focus yet", "secondary"))
-    lines.append((" RECENT", "title"))
-    recent = ([state.timer] if state.timer else []) + sessions
-    for session in recent[:4 if height >= 28 else 1]:
-        started = parse_time(session["started_at"]).astimezone()
-        live = session is state.timer
-        seconds = ui_elapsed(state) if live else session["duration_seconds"]
-        status = session["status"] if live else "saved"
-        label = started.strftime("%a %d  %H:%M")
-        right = f"{status} {clock(seconds)}"
-        title_width = max(0, width - display_width(label + right) - 5)
-        text = f" {label}  {clip(timer_title(session), title_width)}"
-        lines.append((columns(text, right, width), "accent" if live else "secondary"))
-    hints = "w week · m month · y year · x CSV · f focus · r refresh · Esc back · q quit" if width >= 75 else "w/m/y range · x CSV · f · r · Esc/q"
-    footer = [(state.status or ("History capped at 20 pages (2000 sessions)" if history.get("capped") else ""), "warning" if history.get("capped") else "accent"),
-              (hints, "secondary")]
-    return lines[:max(0, height - len(footer))] + [("", "normal")] * max(0, height - len(lines) - len(footer)) + footer
+def timer_header(state, width, boxed):
+    date_text = state.date.strftime("%a %-d %b")
+    title = [("■", "accent"), (" Momentum", "normal_bold")]
+    if boxed and display_width(date_text) + 17 <= width:
+        padding = " " * (width - display_width(date_text) - 14)
+        middle = [("│ ", "secondary"), *title, (padding + date_text + " │", "secondary")]
+        return [("╭" + "─" * (width - 2) + "╮", "secondary"),
+                (StyledText(middle), "normal"), ("╰" + "─" * (width - 2) + "╯", "secondary")]
+    return [(StyledText(title + [(" · " + date_text, "secondary")]), "normal")]
 
 
-def visible_tasks(state):
-    return [t for tasks in task_sections(state.tasks_payload).values() for t in tasks] if state.tasks_payload else []
-
-
-def selected_task(state):
-    tasks = visible_tasks(state)
-    return tasks[min(state.task_selection, len(tasks) - 1)] if tasks else None
-
-
-def tasks_tab_lines(state, width, height, *, footer=None):
-    payload = state.tasks_payload or {"day": state.date.date().isoformat(), "tasks": [], "groups": [], "limits": {}}
-    groups = {g["id"]: g for g in payload["groups"]}
-    sections = task_sections(payload)
-    today = sections["TODAY"]
-    top = tab_top(state, width) + [(f" KAIROS  {sum(t['state'] == 'open' for t in today)} open today · {sum(t['state'] == 'done' for t in today)} done", "title")]
-    limits = payload.get("limits", {})
-    limit_text = []
-    if limits.get("group_limit") is not None:
-        limit_text.append(f"groups {len(groups)}/{limits['group_limit']}")
-    if limits.get("step_reminders") is False:
-        limit_text.append("reminders require an upgrade")
-    if limit_text:
-        top.append((" " + " · ".join(limit_text), "secondary"))
-    selected = selected_task(state)
-    rows, selected_row = [], 0
-    for section, tasks in sections.items():
-        rows.append((" " + section, "title"))
-        if not tasks:
-            rows.append(("   No tasks", "secondary"))
-        for task in tasks:
-            is_selected = selected and task["id"] == selected["id"]
-            done = task["state"] == "done"
-            mark = ("x" if done else "o") if state.ascii else ("✓" if done else "○")
-            group = groups.get(task.get("group_id"))
-            reminder = parse_time(task.get("remind_at"))
-            detail = (" ● " + group["name"]) if group else ""
-            detail += (" " + reminder.astimezone().strftime("%H:%M")) if reminder else ""
-            if state.ascii:
-                detail = ascii_line(detail)
-            title_width = max(4, width - display_width(detail) - 5)
-            if display_width(detail) > width // 2:
-                detail = clip(detail, width // 2)
-                title_width = max(4, width - display_width(detail) - 5)
-            title = clip(ascii_line(task["title"]) if state.ascii else task["title"], title_width)
-            parts = [(('›' if is_selected else ' ') + f" {mark} {title}",
-                      "selected" if is_selected else "secondary" if done else "normal")]
-            parts.append((" " * max(1, width - display_width(parts[0][0]) - display_width(detail)), None))
-            parts.append((detail,
-                          "group_" + group["color"] if group else "secondary"))
-            if is_selected:
-                selected_row = len(rows)
-            rows.append((StyledText(parts), "normal"))
-            if is_selected:
-                if task.get("first_step"):
-                    rows += [("     first step  " + task["first_step"], "secondary")]
-                if reminder:
-                    rows += [("     reminder    " + reminder.astimezone().strftime("%a %d %b at %H:%M"), "secondary")]
-    if footer is None:
-        footer = [(state.status, "accent"), ("Space done/undo · → tomorrow · l later · T today", "secondary"),
-                  ("a add · e edit · r remind · x dismiss · t timer", "secondary"), ("R refresh · Esc back · q quit", "secondary")]
-        if height < 20:
-            footer = footer[:1] + [("Space · a e r x t · → l T · R · Esc/q", "secondary")]
-    count = max(0, height - len(top) - len(footer))
-    start = max(0, selected_row - count + 3)
-    shown = rows[start:start + count]
-    return top + shown + [("", "normal")] * max(0, count - len(shown)) + footer
-
-
-def input_lines(state, width):
-    labels = {"year_value": "Value", "task_add": "New task ›", "task_edit": "Title ›",
-              "task_remind": "Reminder HH:MM ›", "focus_export": "CSV file ›"}
-    if state.overlay == "year_confirm":
-        habit, day = state.pending_edit
-        prompt = f"Change {habit['name']} on {day.isoformat()} (older than 7 days)? y/N"
-    elif state.overlay == "task_dismiss":
-        prompt = f"Dismiss {state.pending_task['title']}? y/N"
+def timer_footer(state, width):
+    overlay, timer, rest = state.overlay, state.timer, state.focus_break
+    if overlay == "tags":
+        hints = [("↑↓", "choose"), ("⏎", "next"), ("esc", "cancel")]
+    elif overlay == "minutes":
+        hints = [("digits", ""), ("⏎", "start"), ("esc", "cancel")]
+    elif overlay == "discard":
+        hints = [("y", "discard"), ("n", "keep")]
+    elif overlay == "help":
+        hints = [("any key", "closes")]
     else:
-        prompt = labels[state.overlay] + " " + state.input_text + "_"
-    lines = tab_top(state, width) + [(line, "accent") for line in wrap_hints(prompt.split(), width, " ")]
-    if state.overlay in ("task_add", "task_remind"):
-        destinations = ("Today", "Tomorrow", "Later") if state.overlay == "task_add" else ("Today", "Tomorrow")
-        lines += [(" " + destinations[state.input_destination] + " · ⇥ switch", "title")]
-    lines += [(state.status, "warning"), ("y confirms · Esc cancels" if state.overlay in ("year_confirm", "task_dismiss") else "Backspace · Enter saves · Esc cancels", "secondary")]
-    return lines
+        if rest:
+            hints = [("space", f"start round {rest['next_round']}"), ("d", "end break")]
+        elif timer:
+            hints = [("space", "pause" if timer["status"] == "running" else "resume"),
+                     ("s", "save"), ("d", "discard")]
+        else:
+            hints = [("t", "start")]
+        hints += [("?", "keys"), ("q", "quit")]
+
+    def footer(compact=False):
+        # Narrow windows tighten the spacing and the space key's name; labels
+        # never change, so every key always reads the same.
+        gap = "  " if compact else "   "
+        parts = []
+        for key, label in hints:
+            if parts:
+                parts.append((gap, None))
+            if compact and key == "space":
+                key = "spc" if state.ascii else "␣"
+            parts += [(key, "normal_bold"), (" " + label if label else "", "secondary")]
+        line = StyledText(parts)
+        return ascii_line(line, timer_ui=True) if state.ascii else line
+
+    line = footer()
+    if display_width(line) > width:
+        hints = [hint for hint in hints if hint[0] != "?"]
+        line = footer()
+    if display_width(line) > width:
+        line = footer(compact=True)
+    while len(hints) > 1 and display_width(line) > width:
+        # Keep the first action and the exit hint when there is no room.
+        hints.pop(-2 if len(hints) > 2 else -1)
+        line = footer(compact=True)
+    return line, "normal"
+
+
+def spaced_lines(groups, height):
+    """Distribute spare rows between groups in proportion to their gap weights."""
+    gaps = height - sum(len(lines) for _, lines in groups)
+    weight = sum(weight for weight, _ in groups)
+    rows = []
+    for units, lines in groups:
+        padding = (gaps * units + weight // 2) // weight if weight else 0
+        rows.extend([("", "normal")] * padding)
+        rows.extend(lines)
+        gaps, weight = gaps - padding, weight - units
+    return rows
+
+
+def timer_rounds(number, on_break):
+    parts = []
+    for index in range(1, 5):
+        if index < number or (index == number and on_break):
+            parts.append(("●", "gold"))
+        elif index == number:
+            parts.append(("◉", "accent"))
+        else:
+            parts.append(("○", "secondary"))
+        if index < 4:
+            parts.append((" ", None))
+    return StyledText(parts + [(f"   round {number} of 4", "secondary")])
+
+
+def timer_clock_lines(state, width, height, footer):
+    timer, rest = state.timer, state.focus_break
+    idle = not timer and not rest
+    elapsed, target = 0, None
+    if rest:
+        elapsed, target = break_elapsed(state), rest["seconds"]
+        label = "Break over" if elapsed >= target else "Break"
+        status = f"● {label} · next: round {rest['next_round']} of 4"
+        tone = "rest"
+    elif timer:
+        elapsed, target = ui_elapsed(state), timer.get("target_duration_seconds")
+        title = focus_title(timer)
+        suffix = " · " + title if title else ""
+        if target and elapsed >= target:
+            status, tone = "● Time's up" + suffix, "gold"
+        elif timer["status"] == "paused":
+            status, tone = "❚❚ Paused" + suffix, "secondary"
+        else:
+            status = StyledText([("●", "accent"), (" " + (title or "Running"), "normal_bold")])
+            tone = "accent"
+    else:
+        status, tone = "No timer running", "secondary"
+
+    total, count = focus_totals(state)
+    hours, minutes = divmod(max(0, total) // 60, 60)
+    duration = f"{hours}h {minutes}m" if hours else f"{minutes}m"
+    today = StyledText([("Today  ", "secondary"), (duration, "normal_bold"),
+                        (f" focused · {count} session{'' if count == 1 else 's'}", "secondary")])
+    today_lines = [centered(state, today, width)]
+    feedback = [centered(state, state.status, width, "warning" if state.status_error else "secondary")] if state.status else []
+    status_lines = [centered(state, status, width, "normal" if tone == "accent" else tone)]
+    round_lines = [] if idle else [centered(state, timer_rounds(rest["saved_round"] if rest else focus_round(state), bool(rest)), width)]
+    progress = []
+    if target:
+        if elapsed >= target and not rest:
+            progress = [centered(state, "Time's up · s saves", width, "gold")]
+        else:
+            remaining = f"{clock(target - elapsed).removeprefix('0')} left"
+            bar_width = min(56, max(0, width - display_width(remaining) - 2))
+            done = elapsed * bar_width // target
+            bar = StyledText([("━" * done, tone), ("─" * (bar_width - done), "secondary"),
+                              (("  " if bar_width else "") + remaining, "secondary")])
+            progress = [centered(state, bar, width)]
+
+    clock_text = clock(target - elapsed if rest else elapsed)
+    clock_tone = "secondary" if timer and timer["status"] == "paused" else tone
+    header = timer_header(state, width, boxed=True)
+    fixed = len(header) + len(progress) + len(round_lines) + len(today_lines) + len(feedback) + 2
+    # Retain the smallest pixel clock through the compact layout, shedding
+    # decoration first. A narrow window may already require the one-line clock.
+    minimum = len(big_clock(clock_text, width, 5))
+    if height - fixed < minimum:
+        compact = timer_header(state, width, boxed=False)
+        fixed -= len(header) - len(compact)
+        header = compact
+    for optional in (today_lines, round_lines):
+        if height - fixed < minimum:
+            fixed -= len(optional)
+            optional.clear()
+    for optional in (progress, feedback, header):
+        if height - fixed < 1:
+            fixed -= len(optional)
+            optional.clear()
+
+    clock_lines = []
+    if height > fixed:
+        available = height - fixed
+        spacing = min(4, max(0, available - minimum)) if height >= 20 else 0
+        clock_lines = [centered(state, row, width, clock_tone)
+                       for row in big_clock(clock_text, width, available - spacing)]
+
+    if height < 3:
+        return (status_lines + [footer])[-height:]
+    groups = [(0, header)]
+    if idle:
+        groups += [(3, clock_lines), (2, status_lines)]
+    else:
+        groups += [(2, status_lines), (1, clock_lines), (1, progress + round_lines)]
+    groups += [(1, today_lines + feedback), (1, [footer])]
+    return spaced_lines(groups, height)
+
+
+def prompt_lines(state, width, height, footer):
+    overlay = state.overlay
+    header = timer_header(state, width, boxed=True)
+    if height < len(header) + 1 + {"tags": 3, "help": len(HELP_LINES)}.get(overlay, 2):
+        header = timer_header(state, width, boxed=False) if height >= 3 else []
+    feedback = [centered(state, state.status, width, "warning")] if state.status and state.status_error else []
+    available = max(0, height - len(header) - len(feedback) - 1)
+    if overlay == "tags":
+        choices = tag_choices(state)
+        count = max(0, available - 2 - (2 if available > 6 else 0))
+        start = max(0, state.picker_selection - count + 1)
+        inset = " " * max(0, (width - 48) // 2)
+        field_width = max(0, width - len(inset) - 3)
+        query = ui_text(state, state.filter_text, 10000)
+        query = cell_slice(query, max(0, display_width(query) - field_width), display_width(query))
+        body = [(inset + "Start a timer", "normal_bold"),
+                (StyledText([(inset, None), ("› ", "accent"), (query + "▌", "normal")]), "normal")]
+        for index, tag in enumerate(choices[start:start + count], start):
+            selected = index == state.picker_selection
+            body.append((inset + ("› " if selected else "  ") + (tag["name"] if tag else "No tag"),
+                         "accent" if selected else "secondary"))
+        if not choices and count:
+            body.append((inset + "  No matching tags", "secondary"))
+    elif overlay == "minutes":
+        field = StyledText([("› ", "accent"), (state.minutes + "▌", "normal")])
+        label = "Countdown minutes (⏎ for none)"
+        line = StyledText([(label + " ", "normal"), (field, None)])
+        if display_width(ui_text(state, line, 10000)) <= width:
+            body = [centered(state, line, width)]
+        else:
+            body = [centered(state, label, width), centered(state, field, width)] if available >= 2 else [centered(state, field, width)]
+    elif overlay == "discard":
+        title = ui_text(state, focus_title(state.pending_discard, default="Untitled timer"), 10000)
+        timing = f" ({clock(state.discard_elapsed)})"
+        question = "without saving?"
+        line = f"Discard {title}{timing} {question}"
+        if display_width(line) <= width or available < 2:
+            body = [centered(state, line, width, "warning")]
+        else:
+            title = ui_text(state, title, width - display_width("Discard " + timing))
+            body = [centered(state, f"Discard {title}{timing}", width, "warning"),
+                    centered(state, question, width, "warning")]
+    else:
+        # One centred block: keys right-aligned in a column, labels after it.
+        entries = [(key, label.format(notify="on" if state.notify else "off")) for key, label in HELP_LINES]
+        key_width = max(display_width(ui_text(state, key, 10000)) for key, _ in entries)
+        block = max(key_width + 2 + display_width(ui_text(state, label, 10000)) for _, label in entries)
+        inset = " " * max(0, (width - block) // 2)
+        body = [(StyledText([(inset + " " * (key_width - display_width(ui_text(state, key, 10000))), None),
+                             (key, "normal_bold"), ("  " + label, "secondary")]), "normal")
+                for key, label in entries]
+        if available < len(body):
+            body = body[:max(0, available - 1)] + body[-1:]
+    return spaced_lines([(0, header), (1, body[:available] + feedback[:height - len(header) - 1]),
+                         (1, [footer])], height)
 
 
 def render(state, width, height):
-    """Build (text, style) rows without curses, I/O, or changes to state.
-
-    Leave the last terminal column unused, including the bottom-right cell.
-    Small screens shed decoration and bars before the selected habit.
-    """
-    width, height = max(0, width - 1), max(0, height)
-    if not width or not height:
+    """Build (text, style) rows without I/O, leaving the last column unused."""
+    if width <= 1 or height <= 0:
         return []
-    if state.overlay in ("year_value", "task_add", "task_edit", "task_remind"):
-        # Inline prompts keep the relevant grid/task selection on screen.
-        footer = [("─" * width, "secondary")] + input_lines(state, width)[len(tab_top(state, width)):]
-        lines = (grid_tab_lines(state, width, height, footer=footer) if state.overlay == "year_value"
-                 else tasks_tab_lines(state, width, height, footer=footer))
-    elif state.overlay in ("year_confirm", "task_dismiss", "focus_export"):
-        lines = input_lines(state, width)
-    elif state.overlay == "focus":
-        lines = focus_lines(state, width, height)
-    elif state.overlay == "grid":
-        lines = grid_lines(state.habits[state.selection], state.date, ascii=state.ascii, monochrome=state.monochrome) if state.habits else []
-        lines += [("", "normal"), (" Any key closes the grid", "secondary")]
-    elif state.overlay == "help":
-        lines = [(" Momentum Grids · Help", "title"), ("", "normal")]
-        lines += [(line, "normal") for line in HELP_LINES]
-        lines += [("", "normal"), (" Any key closes help", "secondary")]
-    elif state.overlay == "tags":
-        top = [(" Start a timer · Choose a tag", "title"),
-               (" Filter: " + state.filter_text, "accent")]
-        bottom = [(state.status, "accent"), ("↑↓ move  Enter choose  Esc cancel", "secondary")]
-        choices = tag_choices(state)
-        count = max(0, height - len(top) - len(bottom))
-        start = max(0, state.picker_selection - count + 1)
-        rows = [(StyledText([(("› " if i == state.picker_selection else "  ") + (tag["name"] if tag else "No tag"),
-                             "selected" if i == state.picker_selection else None)]), "normal")
-                for i, tag in enumerate(choices) if start <= i < start + count]
-        if not choices:
-            rows = [(" No matching tags", "secondary")][:count]
-        lines = top + rows + [("", "normal")] * max(0, count - len(rows)) + bottom
-    elif state.overlay in ("minutes", "discard"):
-        prompt = (" Countdown minutes (Enter for none): " + state.minutes
-                  if state.overlay == "minutes" else state.discard_prompt)
-        # Wrapping keeps the complete destructive confirmation readable at 40 columns.
-        lines = [(" Start a timer" if state.overlay == "minutes" else " Discard timer", "title")]
-        lines += [(line, "accent" if state.overlay == "minutes" else "warning") for line in wrap_hints(prompt.split(), width, " ")]
-        lines += [(state.status, "accent"),
-                  ("Digits · Backspace · Enter · Esc cancel" if state.overlay == "minutes"
-                   else "y discard  N/Esc keep", "secondary")]
-    elif state.tab == 2:
-        lines = grid_tab_lines(state, width, height)
-    elif state.tab == 3:
-        lines = focus_tab_lines(state, width, height)
-    elif state.tab == 4:
-        lines = tasks_tab_lines(state, width, height)
-    else:
-        timer = state.timer
-        top = tab_top(state, width)
-        if timer:
-            elapsed = ui_elapsed(state)
-            label = "● " if timer["status"] == "running" else "❚❚ Paused · "
-            top.append((columns(" " + label + timer_title(timer), clock(elapsed), width), "accent"))
-            target = timer.get("target_duration_seconds")
-            if target:
-                if elapsed >= target:
-                    top.append((" Time's up · press s to save", "accent"))
-                else:
-                    left = f"{clock(target - elapsed)} left"
-                    bar_width = min(20, max(0, width - display_width(left) - 5))
-                    top.append(("   " + progress_bar(elapsed, target, bar_width, ascii=state.ascii) + "  " + left, "secondary"))
-        else:
-            top.append((" No timer running · press t to start one", "secondary"))
-        if height >= 12:
-            top.append(("", "normal"))
-        done, total = today_counts(state.habits)
-        dots = ("#" * done + "o" * (total - done)) if state.ascii else ("●" * done + "○" * (total - done))
-        summary = f" TODAY  {done} of {total} done  " + clip(dots, max(0, width - 55 if width >= 79 else width - 24))
-        if width >= 79:
-            spark, rate = sparkline(state.habits, ascii=state.ascii)
-            summary = columns(summary, f"LAST 9 DAYS {spark} {rate}%", width)
-        top.append((summary, "title"))
-        if height >= 12:
-            _, _, name_width, _, strip_width, _, streak_width = habit_layout(state.habits, width, ascii=state.ascii)
-            heading = "   " + clip("HABIT", name_width).ljust(name_width + 2)
-            heading += "LAST 14 DAYS    " if strip_width else ""
-            heading += "STREAK " if streak_width else ""
-            top.append((heading + "TODAY", "secondary"))
-        hints = ["↑↓ move", "⏎ log", "+ − adjust", "t timer"]
-        if timer:
-            hints += ["p pause" if timer["status"] == "running" else "p resume", "s save", "d discard"]
-        hints += ["g grid", "f focus", "r refresh", "? help", "q quit"]
-        foot = wrap_hints(hints, width) if height >= 10 else [
-            "↑↓ ⏎ ± t " + ("p s d " if timer else "") + "r ? q"
-        ]
-        bottom = [(state.status, "accent")]
-        bottom += ([("─" * width, "secondary")] if height >= 12 else [])
-        bottom += [(line, "secondary") for line in foot]
-        if height >= 20:
-            legend = "    " + "  ".join(day_glyph(code, ascii=state.ascii, monochrome=state.monochrome) + " " + label
-                                        for code, label in zip("dpmfo-", ("done", "partial", "missed", "frozen", "off", "today open")))
-            bottom.insert(0, (legend, "secondary"))
-        # In unusually short terminals, always retain a row for the selection.
-        bottom = bottom[-max(0, height - 1):] if height > 1 else []
-        top = top[:max(0, height - len(bottom) - 1)]
-        count = max(0, height - len(top) - len(bottom))
-        rows = habit_rows(state, width, count)
-        lines = top + rows + [("", "normal")] * max(0, count - len(rows)) + bottom
-    return [(ascii_line(clip(ascii_line(text), width)) if state.ascii else clip(text, width), style)
-            for text, style in lines[:height]]
-
-
-def begin_grid_value(app):
-    state = app.state
-    habit, day = state.pending_edit
-    if habit["habit_type"] == "numeric":
-        entry = next((e for e in habit["entries"] if e["date"] == day.isoformat()), {})
-        state.input_text = number(entry.get("value") or "0")
-        state.overlay = "year_value"
-        state.status = ""
-    else:
-        save_grid_value(app)
-
-
-def save_grid_value(app, value=None):
-    state = app.state
-    habit, day = state.pending_edit
-    # No local mutation on a refused write and no retry of the request.
-    set_history_day(app.client, habit, day, value=value)
-    state.overlay = None
-    state.loaded_tabs.discard(1)
-    state.years = {state.year: state.years[state.year]}
-    state.status = f"Saved {habit['name']} · {day.isoformat()}"
-    app.refresh_year(force=True)
-
-
-def handle_tab_input(app, key):
-    state = app.state
-    overlay = state.overlay
-    inputs = ("year_value", "year_confirm", "task_add", "task_edit", "task_remind", "task_dismiss", "focus_export")
-    if overlay not in inputs:
-        return False
-    if key == "ESC":
-        state.overlay = None
-        state.status = "Cancelled"
-        return True
-    if overlay == "year_confirm":
-        state.overlay = None
-        if key in ("y", "Y"):
-            begin_grid_value(app)
-        else:
-            state.status = "Kept the day unchanged"
-        return True
-    if overlay == "task_dismiss":
-        state.overlay = None
-        if key in ("y", "Y"):
-            change_task(app.client, state.pending_task, "dismiss")
-            app.refresh_tasks()
-            state.status = "Dismissed " + state.pending_task["title"]
-        else:
-            state.status = "Kept the task"
-        return True
-    if key in ("TAB", "\t") and overlay in ("task_add", "task_remind"):
-        state.input_destination = (state.input_destination + 1) % (3 if overlay == "task_add" else 2)
-    elif key == "BACKSPACE":
-        state.input_text = state.input_text[:-1]
-    elif key == "ENTER":
-        if overlay == "year_value":
-            try:
-                value = Decimal(state.input_text)
-            except InvalidOperation as error:
-                raise CLIError("Enter a non-negative number.") from error
-            if not value.is_finite() or value < 0:
-                raise CLIError("Enter a non-negative number.")
-            save_grid_value(app, value)
-        elif overlay == "task_add":
-            add_task(app.client, state.input_text, ("today", "tomorrow", "later")[state.input_destination], identity=state.capture_id)
-            state.overlay = None
-            app.refresh_tasks()
-            state.status = "Added " + state.input_text
-        elif overlay == "task_edit":
-            change_task(app.client, state.pending_task, "edit", title=state.input_text)
-            state.overlay = None
-            app.refresh_tasks()
-            state.status = "Updated task title"
-        elif overlay == "task_remind":
-            try:
-                reminder_time = datetime.strptime(state.input_text, "%H:%M").time()
-            except ValueError as error:
-                raise CLIError("Use HH:MM; Tab chooses today or tomorrow.") from error
-            base = date.fromisoformat(state.tasks_payload["day"]) + timedelta(days=state.input_destination)
-            # astimezone() resolves the local offset for the selected date,
-            # including a DST boundary between today and tomorrow.
-            reminder = datetime.combine(base, reminder_time).astimezone()
-            change_task(app.client, state.pending_task, "remind", remind_at=reminder.isoformat())
-            state.overlay = None
-            app.refresh_tasks()
-            state.status = "Reminder saved"
-        else:
-            if not state.input_text.strip():
-                raise CLIError("Enter a filename, or Esc to cancel.")
-            sessions, capped = focus_history(app.client, state.date.date(), state.focus_days)
-            export_focus(sessions, state.input_text)
-            state.overlay = None
-            state.status = "Exported " + state.input_text + (" · capped at 20 pages" if capped else "")
-    elif isinstance(key, str) and len(key) == 1 and key.isprintable():
-        allowed = "0123456789." if overlay == "year_value" else "0123456789:" if overlay == "task_remind" else None
-        if allowed is None or key in allowed:
-            limit = 200 if overlay in ("task_add", "task_edit") else 1024 if overlay == "focus_export" else 20
-            state.input_text = (state.input_text + key)[:limit]
-    return True
-
-
-def handle_tab_key(app, key):
-    state = app.state
-    if state.tab == 2:
-        payload = state.years.get(state.year, {})
-        habit = grid_habit(state)
-        if key == "r":
-            app.refresh_year(force=True)
-            state.status = "Refreshed"
-        elif key in ("[", "]"):
-            if key == "]" and not payload.get("can_go_to_next_year"):
-                state.status = "Already at the latest year"
-                return True
-            new_year = state.year + (1 if key == "]" else -1)
-            if new_year < 1900:
-                state.status = "The earliest supported year is 1900"
-                return True
-            state.year = new_year
-            try:
-                state.grid_cursor = state.grid_cursor.replace(year=new_year)
-            except ValueError:  # Feb 29 in a non-leap year
-                state.grid_cursor = date(new_year, 2, 28)
-            app.refresh_year()
-            state.status = ""
-        elif key in ("TAB", "\t", "BTAB"):
-            habits = payload.get("habits", [])
-            if habits:
-                state.grid_selection = (state.grid_selection + (-1 if key == "BTAB" else 1)) % len(habits)
-                state.status = ""
-        elif key in ("UP", "DOWN", "LEFT", "RIGHT") and habit:
-            delta = {"UP": -1, "DOWN": 1, "LEFT": -7, "RIGHT": 7}[key]
-            candidate = state.grid_cursor + timedelta(days=delta)
-            if candidate.year == state.year:
-                state.grid_cursor = candidate
-            elif key in ("LEFT", "RIGHT"):
-                state.grid_selection = (state.grid_selection + (1 if key == "RIGHT" else -1)) % len(payload["habits"])
-            state.status = ""
-        elif key == "ENTER" and habit:
-            if state.grid_cursor > state.date.date():
-                state.status = "Future dates cannot be edited."
-            elif habit.get("can_log") is False:
-                state.status = (habit.get("logging_block") or {}).get("message", "This habit cannot be logged.")
-            else:
-                state.pending_edit = (habit, state.grid_cursor)
-                if (state.date.date() - state.grid_cursor).days > 7:
-                    state.overlay = "year_confirm"
-                else:
-                    begin_grid_value(app)
-        return True
-    if state.tab == 3:
-        if key in ("w", "m", "y"):
-            state.focus_days = {"w": 7, "m": 30, "y": 365}[key]
-            state.status = ""
-            app.refresh_stats()
-        elif key == "r":
-            state.status = ""
-            app.refresh_stats(force=True)
-        elif key == "x":
-            state.overlay, state.input_text = "focus_export", ""
-        elif key in ("t", "p", "s", "d"):
-            return False
-        return True
-    if state.tab == 4:
-        task = selected_task(state)
-        if key in ("UP", "DOWN", "j", "k"):
-            state.task_selection = min(max(0, state.task_selection + (1 if key in ("DOWN", "j") else -1)), max(0, len(visible_tasks(state)) - 1))
-        elif key == "R" or (key == "r" and task is None):
-            app.refresh_tasks()
-            state.status = "Refreshed"
-        elif key == "a":
-            state.overlay, state.input_text, state.input_destination = "task_add", "", 0
-            state.capture_id = str(uuid.uuid4())
-            state.status = ""
-        elif task:
-            if key in (" ", "RIGHT", "l", "T"):
-                action = ("undo" if task["state"] == "done" else "done") if key == " " else {"RIGHT": "tomorrow", "l": "later", "T": "today"}[key]
-                change_task(app.client, task, action)
-                app.refresh_tasks()
-                state.status = f"{task['title']} · {action}"
-            elif key in ("e", "r", "x"):
-                state.pending_task = dict(task)
-                state.overlay = {"e": "task_edit", "r": "task_remind", "x": "task_dismiss"}[key]
-                state.input_text = task["title"] if key == "e" else ""
-                state.input_destination = 0
-                state.status = ""
-            elif key == "t":
-                if state.timer:
-                    state.status = "Save (s) or discard (d) the current timer first"
-                else:
-                    session = start_timer(app.client, name=task["title"])
-                    state.timer, state.timer_fetched_at = session, time.monotonic()
-                    state.focus_break = None
-                    state.status = "Started " + task["title"]
-        return True
-    return False
+    gutter = "  " if width >= 24 else ""
+    width -= 1 + 2 * len(gutter)
+    # The footer is left-aligned, so it may run into the right gutter.
+    footer_width = width + len(gutter)
+    footer = timer_footer(state, footer_width)
+    rows = prompt_lines(state, width, height, footer) if state.overlay else timer_clock_lines(state, width, height, footer)
+    return [(StyledText([(gutter, None), (ui_text(state, line, footer_width if row is footer else width), None)]), style)
+            if line else (line, style)
+            for row in rows for line, style in (row,)]
 
 
 def handle_key(app, key):
-    """Translate terminal keys and handle input; API errors become status text."""
+    """Translate terminal keys and handle timer input."""
     state = app.state
     if isinstance(key, int):
         import curses
 
         key = {curses.KEY_UP: "UP", curses.KEY_DOWN: "DOWN", curses.KEY_ENTER: "ENTER",
-               curses.KEY_LEFT: "LEFT", curses.KEY_RIGHT: "RIGHT", curses.KEY_BTAB: "BTAB",
                curses.KEY_BACKSPACE: "BACKSPACE", curses.KEY_RESIZE: "RESIZE"}.get(key, key)
     key = {"\n": "ENTER", "\r": "ENTER", "\x1b": "ESC", "\x7f": "BACKSPACE", "\b": "BACKSPACE"}.get(key, key)
     if key in ("RESIZE", -1):
         return
-    editing = state.overlay in ("task_add", "task_edit", "focus_export", "tags")
-    if key == "\x03" or (key == "q" and not editing):
+    if key == "\x03" or (key == "q" and state.overlay != "tags"):
         state.focus_break = None
         app.quit = True
         return
-    if state.overlay in ("help", "grid") and key not in ("1", "2", "3", "4"):
+    if state.overlay == "help":
         state.overlay = None
         return
+    if key == "ESC" and state.overlay in ("tags", "minutes"):
+        state.overlay = None
+        app.feedback("")
+        return
     try:
-        if handle_tab_input(app, key):
-            return
-        if state.overlay in (None, "focus", "help", "grid") and key in ("1", "2", "3", "4"):
-            app.open_tab(int(key))
-            return
-        if state.overlay is None:
-            if key == "f":
-                if state.timer or state.focus_break:
-                    state.overlay = "focus"
-                    app.refresh_focus()
-                else:
-                    state.status = "No timer running · press t to start one"
-                return
-            if key == "ESC" and state.tab != 1:
-                app.open_tab(1)
-                return
-            if state.tab != 1 and handle_tab_key(app, key):
-                return
-        if state.overlay == "discard":
-            session = state.pending_discard
-            state.overlay = state.discard_return
-            state.discard_return = None
-            if key in ("y", "Y"):
-                change_timer(app.client, session, "discard")
-                state.timer = None
-                state.overlay = None
-                app.refresh(f"Discarded {timer_title(session)}")
-            else:
-                state.status = "Kept the timer"
-            return
-        if state.overlay == "focus":
-            if key in ("ESC", "f"):
-                state.overlay = None
-                return
-            if key == "n":
-                state.notify = not state.notify
-                if state.focus_break:
-                    state.status = f"Notifications {'on' if state.notify else 'off'}"
-                return
-            if state.focus_break:
-                if key in (" ", "p"):
-                    app.start_focus_round()
-                elif key == "s":
-                    state.status = "Breaks aren't saved"
-                elif key == "d":
-                    state.focus_break = state.overlay = None
-                    state.status = "Ended the break"
-                return
-            if key == " ":
-                key = "p"
-            if key not in ("p", "s", "d"):
-                return
         if state.overlay == "tags":
             choices = tag_choices(state)
-            if key == "ESC":
-                state.overlay = None
-            elif key in ("UP", "DOWN"):
+            if key in ("UP", "DOWN"):
                 delta = 1 if key == "DOWN" else -1
                 state.picker_selection = min(max(0, state.picker_selection + delta), max(0, len(choices) - 1))
-            elif key == "ENTER":
-                if choices:
-                    state.pending_tag = choices[state.picker_selection]
-                    state.minutes = ""
-                    state.overlay = "minutes"
+            elif key == "ENTER" and choices:
+                state.pending_tag = choices[state.picker_selection]
+                state.minutes = ""
+                state.overlay = "minutes"
             elif key == "BACKSPACE" or (isinstance(key, str) and len(key) == 1 and key.isprintable()):
                 state.filter_text = state.filter_text[:-1] if key == "BACKSPACE" else state.filter_text + key
                 state.picker_selection = 0
             return
         if state.overlay == "minutes":
-            if key == "ESC":
-                state.overlay = None
-            elif key == "BACKSPACE":
+            if key == "BACKSPACE":
                 state.minutes = state.minutes[:-1]
             elif key == "ENTER":
                 session = start_timer(app.client, tag=state.pending_tag, minutes=int(state.minutes or "0"))
-                state.timer = session
-                state.timer_fetched_at = time.monotonic()
-                state.focus_break = None
+                app.set_timer(session)
                 state.overlay = None
-                app.refresh(f"Started {timer_title(session)}")
-            elif isinstance(key, str) and key in "0123456789" and len(key) == 1:
+                app.feedback(f"Started {focus_title(session, default='Untitled timer')}")
+            elif isinstance(key, str) and len(key) == 1 and key in "0123456789":
                 state.minutes = (state.minutes + key)[:6]
             return
-        if key == "ESC":
-            state.overlay = None
-        elif key == "?":
+        if state.overlay == "discard":
+            session = state.pending_discard
+            state.pending_discard = state.overlay = None
+            if key in ("y", "Y"):
+                change_timer(app.client, session, "discard")
+                if state.timer and state.timer["id"] == session["id"]:
+                    app.set_timer(None)
+                app.feedback(f"Discarded {focus_title(session, default='Untitled timer')}")
+            else:
+                app.feedback("Kept the timer")
+            return
+        if key == "?":
             state.overlay = "help"
-        elif key == "g" and state.habits:
-            state.overlay = "grid"
-        elif key in ("UP", "k", "DOWN", "j"):
-            delta = 1 if key in ("DOWN", "j") else -1
-            state.selection = min(max(0, state.selection + delta), max(0, len(state.habits) - 1))
+        elif key == "n":
+            state.notify = not state.notify
+            app.feedback(f"Notifications {'on' if state.notify else 'off'}")
         elif key == "r":
             app.refresh("Refreshed")
-        elif key == "t":
-            app.refresh()
+        elif key == "t" and not state.focus_break:
+            if not state.timer:
+                app.set_timer(active_timer(app.client))
             if state.timer:
-                state.status = "Save (s) or discard (d) the current timer first"
+                app.feedback("Save (s) or discard (d) first")
             else:
                 state.tags = focus_tags(app.client)
                 state.filter_text, state.picker_selection = "", 0
                 state.overlay = "tags"
-        elif key in ("p", "s", "d"):
-            if not state.timer:
-                state.status = "No timer running · press t to start one"
-                return
+                app.feedback("")
+        elif state.focus_break:
+            if key in (" ", "p"):
+                app.start_focus_round()
+            elif key == "d":
+                state.focus_break = None
+                app.feedback("Ended the break")
+            elif key == "s":
+                app.feedback("Breaks aren't saved")
+        elif state.timer:
             session = state.timer
             if key == "d":
-                state.discard_return = state.overlay
-                state.pending_discard = session
-                state.discard_prompt = f"Discard {timer_title(session)} ({clock(ui_elapsed(state))}) without saving? y/N"
+                state.pending_discard, state.discard_elapsed = session, ui_elapsed(state)
                 state.overlay = "discard"
-                return
-            action = "finish" if key == "s" else "pause" if session["status"] == "running" else "resume"
-            updated = change_timer(app.client, session, action)
-            if action == "finish" and state.overlay == "focus":
-                app.begin_focus_break(updated)
-                return
-            state.timer = None if action == "finish" else updated
-            if action == "finish":
-                state.overlay = None
-                state.focus_windows.clear()
-                if state.tab == 3:
-                    app.refresh_stats()
-            state.timer_fetched_at = time.monotonic()
-            verb = {"finish": "Saved", "pause": "Paused", "resume": "Resumed"}[action]
-            app.refresh(f"{verb} {timer_title(session)}")
-        elif key in ("ENTER", " ", "+", "=", "-", "_") and state.habits:
-            habit = state.habits[state.selection]
-            if habit["habit_type"] == "binary":
-                completed = key in ("+", "=") or (key in ("ENTER", " ") and not habit["today"]["completed"])
-                set_today(app.client, habit, completed=completed)
-                message = ("Logged " if completed else "Cleared ") + habit["name"]
-            else:
-                raw = str(-Decimal(habit.get("quick_step") or "1")) if key in ("-", "_") else None
-                set_today(app.client, habit, value=numeric_value(habit, raw))
-                message = f"Logged {habit['name']}: {habit_detail(habit)}"
-            app.refresh(message)
-            state.years.clear()
+                app.feedback("")
+            elif key == "s":
+                app.begin_focus_break(change_timer(app.client, session, "finish"))
+            elif key in (" ", "p"):
+                action = "pause" if session["status"] == "running" else "resume"
+                app.set_timer(change_timer(app.client, session, action))
+                app.feedback(f"{action.title()}d {focus_title(session, default='Untitled timer')}")
     except CLIError as error:
-        if state.overlay == "focus" and state.focus_break:
-            state.status = str(error)
-        elif state.tab == 1 and state.overlay not in ("year_value", "year_confirm", "task_add", "task_edit", "task_remind", "task_dismiss", "focus_export"):
-            app.refresh(str(error))
-        else:
-            state.status = str(error)
-            if isinstance(error, APIError) and error.status == 409 and state.tab == 4:
-                state.overlay = None
-                try:
-                    app.refresh_tasks()
-                except CLIError as refresh_error:
-                    state.status += " · " + str(refresh_error)
+        app.feedback(str(error), error=True)
 
 
 def curses_ui(screen, app):
@@ -2819,51 +2181,27 @@ def curses_ui(screen, app):
         curses.curs_set(0)
     screen.keypad(True)
     screen.timeout(1000)
-    styles = {"normal": 0, "title": curses.A_BOLD, "accent": curses.A_BOLD,
-              "secondary": curses.A_DIM, "selected": curses.A_REVERSE | curses.A_BOLD,
-              "gold": curses.A_BOLD, "partial": 0, "missed": curses.A_DIM,
-              "frozen": 0, "warning": curses.A_BOLD,
-              "rest": curses.A_BOLD, "key": curses.A_REVERSE,
-              "tab_active": curses.A_BOLD | curses.A_UNDERLINE | curses.A_REVERSE,
-              "cursor": curses.A_REVERSE | curses.A_BOLD}
-    styles.update({"group_" + name: 0 for name in GROUP_INDEXES})
-    # wrapper() initializes colors. Keep pair zero on the terminal's background
-    # even when NO_COLOR disables all accent pairs.
+    styles = {
+        "normal": 0, "secondary": curses.A_DIM,
+        "accent": curses.A_BOLD, "gold": curses.A_BOLD, "warning": curses.A_BOLD,
+        "rest": curses.A_BOLD,
+    }
+    # Keep pair zero on the terminal's background, even without colour.
     with contextlib.suppress(curses.error):
         curses.use_default_colors()
-    colors = app.color != "never" and "NO_COLOR" not in os.environ and curses.has_colors()
-    app.state.monochrome = not colors
-    if colors:
+    if app.color != "never" and "NO_COLOR" not in os.environ and curses.has_colors():
         with contextlib.suppress(curses.error):
-            theme = theme_name()
-            palette = PALETTES[theme]
-            for pair, style in enumerate(("accent", "secondary", "gold", "partial", "missed", "frozen", "warning", "normal"), 1):
-                basic = curses.COLOR_CYAN if style == "frozen" else curses.COLOR_RED if style == "warning" else curses.COLOR_YELLOW
-                curses.init_pair(pair, palette[style][1] if curses.COLORS >= 256 else basic, -1)
-                styles[style] |= curses.color_pair(pair)
-            for style in ("title", "accent", "selected"):
-                styles[style] |= curses.color_pair(1)
-            styles["tab_active"] = curses.A_BOLD | curses.A_UNDERLINE | curses.color_pair(1)
-            styles["cursor"] |= curses.color_pair(1)
-            indexes = GROUP_LIGHT_INDEXES if theme == "light" else GROUP_INDEXES
-            basics = (curses.COLOR_BLUE, curses.COLOR_MAGENTA, curses.COLOR_GREEN, curses.COLOR_MAGENTA,
-                      curses.COLOR_YELLOW, curses.COLOR_CYAN, curses.COLOR_BLUE, curses.COLOR_RED,
-                      curses.COLOR_GREEN, curses.COLOR_CYAN)
-            for pair, ((name, index), basic) in enumerate(zip(indexes.items(), basics), 9):
-                curses.init_pair(pair, index if curses.COLORS >= 256 else basic, -1)
-                styles["group_" + name] = curses.color_pair(pair)
-            curses.init_pair(19, palette["rest"][1] if curses.COLORS >= 256 else curses.COLOR_CYAN, -1)
-            styles["rest"] |= curses.color_pair(19)
-            if curses.COLORS >= 256:
-                foreground, background = palette["normal"][1], palette["key_bg"][1]
-            elif theme == "light":
-                foreground, background = curses.COLOR_BLACK, curses.COLOR_WHITE
-            else:
-                foreground, background = curses.COLOR_WHITE, curses.COLOR_BLACK
-            curses.init_pair(20, foreground, background)
-            styles["key"] = curses.color_pair(20)
+            palette = PALETTES[theme_name()]
+            basics = {
+                "accent": curses.COLOR_YELLOW, "secondary": None, "gold": curses.COLOR_YELLOW,
+                "warning": curses.COLOR_RED, "rest": curses.COLOR_CYAN, "normal": None,
+            }
+            for pair, (style, basic) in enumerate(basics.items(), 1):
+                foreground = palette[style][1] if curses.COLORS >= 256 else basic
+                if foreground is not None:
+                    curses.init_pair(pair, foreground, -1)
+                    styles[style] |= curses.color_pair(pair)
     styles["normal_bold"] = styles["normal"] | curses.A_BOLD
-    styles["secondary_bold"] = styles["secondary"] | curses.A_BOLD
     app.refresh()
     while not app.quit:
         app.state.now = time.monotonic()
@@ -3003,7 +2341,10 @@ def build_parser():
     parser.set_defaults(handler=cmd_ui)
     commands = parser.add_subparsers(dest="command", metavar="command")
 
-    commands.add_parser("ui", help="open the interactive view").set_defaults(handler=cmd_ui)
+    commands.add_parser(
+        "ui", help="open the interactive focus timer",
+        description="Open the interactive focus timer.",
+    ).set_defaults(handler=cmd_ui)
 
     login = commands.add_parser("login", help="sign in once (approve in your browser)")
     login.add_argument("--password", action="store_true", help="use email and password instead of the browser")
