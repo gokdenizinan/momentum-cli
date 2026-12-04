@@ -43,7 +43,7 @@ from urllib.request import Request, urlopen
 
 DEFAULT_BASE_URL = "https://momentumgrids.com"
 API_PREFIX = "/api/v1/mobile/"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 CLIENT_VERSION = f"cli-{VERSION}"
 # Refresh early so a request never races the 15-minute access-token expiry.
 REFRESH_MARGIN = timedelta(seconds=60)
@@ -1528,7 +1528,6 @@ class UIState:
     ascii: bool = field(default_factory=use_ascii)
     completed_sessions: list = field(default_factory=list)
     completed_date: date | None = None
-    focus_break: dict | None = None
     notify: bool = field(default_factory=lambda: os.environ.get("MOMENTUM_NOTIFY") != "0")
 
 
@@ -1549,8 +1548,6 @@ class UIApp:
         state = self.state
         state.timer = timer
         state.timer_fetched_at = state.now = time.monotonic()
-        if timer:
-            state.focus_break = None
 
     def refresh(self, message=None):
         """Keep the last good data on failure and throttle even failed polls."""
@@ -1581,42 +1578,16 @@ class UIApp:
             self.notified.add(timer["id"])
             notify_done(timer, enabled=state.notify)
             return True
-        rest = state.focus_break
-        if rest and not rest["notified"] and break_elapsed(state) >= rest["seconds"]:
-            rest["notified"] = True
-            if state.notify:
-                notify_desktop(f"Break over · round {rest['next_round']} of 4 is next", enabled=True)
-                return True
         return False
 
-    def begin_focus_break(self, saved):
+    def record_saved(self, saved):
         state = self.state
-        saved_round = focus_round(state)
         self.set_timer(None)
-        state.focus_break = {
-            "started": state.now, "seconds": break_minutes(saved_round) * 60,
-            "saved_round": saved_round, "next_round": saved_round % 4 + 1,
-            "association": {key: saved["association"][key] for key in ("kind", "id", "name")},
-            "name": saved["name"], "target_seconds": saved.get("target_duration_seconds"),
-            "notified": False,
-        }
         if state.completed_date != state.date.date():
             state.completed_date = state.date.date()
             state.completed_sessions = []
         state.completed_sessions.append(saved)
         self.feedback(f"Saved {focus_title(saved, default='Untitled timer')}")
-
-    def start_focus_round(self):
-        rest = self.state.focus_break
-        association = rest["association"]
-        target = rest["target_seconds"]
-        session = start_timer(self.client,
-                              tag=association if association["kind"] == "tag" else None,
-                              habit=association if association["kind"] == "habit" else None,
-                              name=rest["name"] or None, minutes=target / 60 if target else None)
-        self.set_timer(session)
-        title = focus_title(session, default="Untitled timer")
-        self.feedback(f"Started round {rest['next_round']} · {title}")
 
 
 def display_width(text):
@@ -1767,20 +1738,6 @@ def big_clock(text, width, height, *, ascii=False):
     return [text]
 
 
-def focus_round(state):
-    rounds_done = len(state.completed_sessions) if state.completed_date == state.date.date() else 0
-    return rounds_done % 4 + 1
-
-
-def break_minutes(round_number):
-    return 15 if round_number == 4 else 5
-
-
-def break_elapsed(state):
-    rest = state.focus_break
-    return min(rest["seconds"], max(0, int(state.now - rest["started"])))
-
-
 def ascii_line(line, *, timer_ui=False):
     table = str.maketrans({"·": ".", "─": "-", "↑": "^", "↓": "v", "⏎": "Enter",
                            "−": "-", "±": "+/-", "…": "~", "●": "*", "❚": "|",
@@ -1804,8 +1761,8 @@ def ascii_line(line, *, timer_ui=False):
 HELP_LINES = (
     ("t", "start"),
     ("space/p", "pause/resume"),
-    ("s", "save and start a break"),
-    ("d", "discard / end break"),
+    ("s", "save"),
+    ("d", "discard"),
     ("n", "notifications on/off ({notify})"),
     ("r", "refresh"),
     ("q/Ctrl-C", "quit, timer keeps running"),
@@ -1847,7 +1804,7 @@ def timer_header(state, width, boxed):
 
 
 def timer_footer(state, width):
-    overlay, timer, rest = state.overlay, state.timer, state.focus_break
+    overlay, timer = state.overlay, state.timer
     if overlay == "tags":
         hints = [("↑↓", "choose"), ("⏎", "next"), ("esc", "cancel")]
     elif overlay == "minutes":
@@ -1857,9 +1814,7 @@ def timer_footer(state, width):
     elif overlay == "help":
         hints = [("any key", "closes")]
     else:
-        if rest:
-            hints = [("space", f"start round {rest['next_round']}"), ("d", "end break")]
-        elif timer:
+        if timer:
             hints = [("space", "pause" if timer["status"] == "running" else "resume"),
                      ("s", "save"), ("d", "discard")]
         else:
@@ -1906,30 +1861,11 @@ def spaced_lines(groups, height):
     return rows
 
 
-def timer_rounds(number, on_break):
-    parts = []
-    for index in range(1, 5):
-        if index < number or (index == number and on_break):
-            parts.append(("●", "gold"))
-        elif index == number:
-            parts.append(("◉", "accent"))
-        else:
-            parts.append(("○", "secondary"))
-        if index < 4:
-            parts.append((" ", None))
-    return StyledText(parts + [(f"   round {number} of 4", "secondary")])
-
-
 def timer_clock_lines(state, width, height, footer):
-    timer, rest = state.timer, state.focus_break
-    idle = not timer and not rest
+    timer = state.timer
+    idle = not timer
     elapsed, target = 0, None
-    if rest:
-        elapsed, target = break_elapsed(state), rest["seconds"]
-        label = "Break over" if elapsed >= target else "Break"
-        status = f"● {label} · next: round {rest['next_round']} of 4"
-        tone = "rest"
-    elif timer:
+    if timer:
         elapsed, target = ui_elapsed(state), timer.get("target_duration_seconds")
         title = focus_title(timer)
         suffix = " · " + title if title else ""
@@ -1951,10 +1887,9 @@ def timer_clock_lines(state, width, height, footer):
     today_lines = [centered(state, today, width)]
     feedback = [centered(state, state.status, width, "warning" if state.status_error else "secondary")] if state.status else []
     status_lines = [centered(state, status, width, "normal" if tone == "accent" else tone)]
-    round_lines = [] if idle else [centered(state, timer_rounds(rest["saved_round"] if rest else focus_round(state), bool(rest)), width)]
     progress = []
     if target:
-        if elapsed >= target and not rest:
+        if elapsed >= target:
             progress = [centered(state, "Time's up · s saves", width, "gold")]
         else:
             remaining = f"{clock(target - elapsed).removeprefix('0')} left"
@@ -1964,10 +1899,10 @@ def timer_clock_lines(state, width, height, footer):
                               (("  " if bar_width else "") + remaining, "secondary")])
             progress = [centered(state, bar, width)]
 
-    clock_text = clock(target - elapsed if rest else elapsed)
+    clock_text = clock(elapsed)
     clock_tone = "secondary" if timer and timer["status"] == "paused" else tone
     header = timer_header(state, width, boxed=True)
-    fixed = len(header) + len(progress) + len(round_lines) + len(today_lines) + len(feedback) + 2
+    fixed = len(header) + len(progress) + len(today_lines) + len(feedback) + 2
     # Retain the smallest pixel clock through the compact layout, shedding
     # decoration first. A narrow window may already require the one-line clock.
     minimum = len(big_clock(clock_text, width, 5))
@@ -1975,10 +1910,9 @@ def timer_clock_lines(state, width, height, footer):
         compact = timer_header(state, width, boxed=False)
         fixed -= len(header) - len(compact)
         header = compact
-    for optional in (today_lines, round_lines):
-        if height - fixed < minimum:
-            fixed -= len(optional)
-            optional.clear()
+    if height - fixed < minimum:
+        fixed -= len(today_lines)
+        today_lines.clear()
     for optional in (progress, feedback, header):
         if height - fixed < 1:
             fixed -= len(optional)
@@ -1997,7 +1931,7 @@ def timer_clock_lines(state, width, height, footer):
     if idle:
         groups += [(3, clock_lines), (2, status_lines)]
     else:
-        groups += [(2, status_lines), (1, clock_lines), (1, progress + round_lines)]
+        groups += [(2, status_lines), (1, clock_lines), (1, progress)]
     groups += [(1, today_lines + feedback), (1, [footer])]
     return spaced_lines(groups, height)
 
@@ -2086,7 +2020,6 @@ def handle_key(app, key):
     if key in ("RESIZE", -1):
         return
     if key == "\x03" or (key == "q" and state.overlay != "tags"):
-        state.focus_break = None
         app.quit = True
         return
     if state.overlay == "help":
@@ -2139,7 +2072,7 @@ def handle_key(app, key):
             app.feedback(f"Notifications {'on' if state.notify else 'off'}")
         elif key == "r":
             app.refresh("Refreshed")
-        elif key == "t" and not state.focus_break:
+        elif key == "t":
             if not state.timer:
                 app.set_timer(active_timer(app.client))
             if state.timer:
@@ -2149,14 +2082,6 @@ def handle_key(app, key):
                 state.filter_text, state.picker_selection = "", 0
                 state.overlay = "tags"
                 app.feedback("")
-        elif state.focus_break:
-            if key in (" ", "p"):
-                app.start_focus_round()
-            elif key == "d":
-                state.focus_break = None
-                app.feedback("Ended the break")
-            elif key == "s":
-                app.feedback("Breaks aren't saved")
         elif state.timer:
             session = state.timer
             if key == "d":
@@ -2164,7 +2089,7 @@ def handle_key(app, key):
                 state.overlay = "discard"
                 app.feedback("")
             elif key == "s":
-                app.begin_focus_break(change_timer(app.client, session, "finish"))
+                app.record_saved(change_timer(app.client, session, "finish"))
             elif key in (" ", "p"):
                 action = "pause" if session["status"] == "running" else "resume"
                 app.set_timer(change_timer(app.client, session, action))

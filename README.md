@@ -54,7 +54,6 @@ Run `momentum` on its own for a calm, full-window focus clock:
       ██████  ██████      ██████  ██████
 
       ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━──────  3:50 left
-                    ● ● ◉ ○   round 3 of 4
 
                 Today  1h 41m focused · 4 sessions
 
@@ -65,14 +64,14 @@ Run `momentum` on its own for a calm, full-window focus clock:
 | --- | --- |
 | t | Start a timer: type to find a tag, Enter, then minutes for a countdown (or Enter for none) |
 | Space or p | Pause or resume |
-| s | Save the timer and start a break: 5 minutes, 15 after round 4. Space starts the next round, d ends the break |
+| s | Save the timer |
 | d | Discard the timer (asks first) |
 | n | Notifications on or off |
 | r | Refresh |
 | ? | All keys |
 | q | Quit — your timer keeps running |
 
-When a countdown or a break ends, you get a bell and, on a Mac, a notification
+When a countdown ends, you get a bell and, on a Mac, a notification
 (`MOMENTUM_NOTIFY=0` turns it off). Habits, grids, focus history and tasks are
 single commands (below).
 
