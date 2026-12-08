@@ -43,13 +43,12 @@ from urllib.request import Request, urlopen
 
 DEFAULT_BASE_URL = "https://momentumgrids.com"
 API_PREFIX = "/api/v1/mobile/"
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 CLIENT_VERSION = f"cli-{VERSION}"
 # Refresh early so a request never races the 15-minute access-token expiry.
 REFRESH_MARGIN = timedelta(seconds=60)
-WATCH_POLL_SECONDS = 30
-# The interactive view ticks locally; a slower server poll keeps hosting costs down.
-UI_POLL_SECONDS = 60
+BACKGROUND_SYNC_SECONDS = 15 * 60  # >= 3x Neon's 5-minute suspend timeout
+IDLE_SYNC_STOP_SECONDS = 30 * 60  # no automatic requests after this much quiet
 GET_STARTED = '''Get started:
   momentum login            sign in once (approve in your browser)
   momentum                  open the interactive focus timer
@@ -437,10 +436,13 @@ def focus_tags(client, *, include_archived=False):
 
 def watch(client, session, out):
     """Redraw the timer every second until Ctrl-C; the timer itself keeps running."""
-    fetched = time.monotonic()
+    started = last_sync = fetched = time.monotonic()
     try:
         while True:
-            if time.monotonic() - fetched >= WATCH_POLL_SECONDS:
+            now = time.monotonic()
+            if (now - last_sync >= BACKGROUND_SYNC_SECONDS
+                    and now - started <= IDLE_SYNC_STOP_SECONDS):
+                last_sync = now
                 session = active_timer(client)
                 fetched = time.monotonic()
                 if session is None:
@@ -1536,7 +1538,7 @@ class UIApp:
         self.client = client
         self.color = color
         self.state = UIState()
-        self.last_refresh = -UI_POLL_SECONDS
+        self.last_refresh = -BACKGROUND_SYNC_SECONDS
         self.quit = False
         self.notified = set()
 
@@ -2008,6 +2010,10 @@ def render(state, width, height):
             for row in rows for line, style in (row,)]
 
 
+def is_quit_key(key, overlay):
+    return key == "\x03" or (key == "q" and overlay != "tags")
+
+
 def handle_key(app, key):
     """Translate terminal keys and handle timer input."""
     state = app.state
@@ -2019,7 +2025,7 @@ def handle_key(app, key):
     key = {"\n": "ENTER", "\r": "ENTER", "\x1b": "ESC", "\x7f": "BACKSPACE", "\b": "BACKSPACE"}.get(key, key)
     if key in ("RESIZE", -1):
         return
-    if key == "\x03" or (key == "q" and state.overlay != "tags"):
+    if is_quit_key(key, state.overlay):
         app.quit = True
         return
     if state.overlay == "help":
@@ -2058,9 +2064,11 @@ def handle_key(app, key):
             session = state.pending_discard
             state.pending_discard = state.overlay = None
             if key in ("y", "Y"):
+                if not state.timer or state.timer["id"] != session["id"]:
+                    app.feedback("The timer was finished or discarded elsewhere")
+                    return
                 change_timer(app.client, session, "discard")
-                if state.timer and state.timer["id"] == session["id"]:
-                    app.set_timer(None)
+                app.set_timer(None)
                 app.feedback(f"Discarded {focus_title(session, default='Untitled timer')}")
             else:
                 app.feedback("Kept the timer")
@@ -2127,11 +2135,13 @@ def curses_ui(screen, app):
                     curses.init_pair(pair, foreground, -1)
                     styles[style] |= curses.color_pair(pair)
     styles["normal_bold"] = styles["normal"] | curses.A_BOLD
+    last_action = time.monotonic()
     app.refresh()
     while not app.quit:
         app.state.now = time.monotonic()
         app.state.date = datetime.now().astimezone()
-        if app.state.now - app.last_refresh >= UI_POLL_SECONDS:
+        if (app.state.now - app.last_refresh >= BACKGROUND_SYNC_SECONDS
+                and app.state.now - last_action < IDLE_SYNC_STOP_SECONDS):
             app.refresh()
         if app.check_done():
             with contextlib.suppress(curses.error):
@@ -2149,6 +2159,13 @@ def curses_ui(screen, app):
             key = screen.get_wch()
         except curses.error:  # timeout: redraw the local timer
             continue
+        if key in (curses.KEY_RESIZE, -1):
+            continue
+        last_action = time.monotonic()
+        manual_refresh = key == "r" and app.state.overlay is None
+        if (last_action - app.last_refresh >= BACKGROUND_SYNC_SECONDS
+                and not manual_refresh and not is_quit_key(key, app.state.overlay)):
+            app.refresh()
         handle_key(app, key)
 
 
@@ -2349,7 +2366,8 @@ def build_parser():
     done.add_argument("query")
     done.set_defaults(handler=cmd_task)
     prompt = commands.add_parser("prompt", help="cached one-line status for shells and tmux")
-    prompt.add_argument("--max-age", type=float, default=60, help="refresh cache after this many seconds (default: 60)")
+    prompt.add_argument("--max-age", type=float, default=BACKGROUND_SYNC_SECONDS,
+                        help="refresh cache after this many seconds (default: %(default)s)")
     prompt.add_argument("--format", help="template: {timer}, {elapsed}, {done}, {total}")
     prompt.add_argument("--tmux", action="store_true", help="emit tmux styles instead of ANSI")
     prompt.set_defaults(handler=cmd_prompt)

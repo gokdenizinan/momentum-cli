@@ -105,8 +105,9 @@ Most read commands take `--json` for scripts.
 ## In your prompt or tmux
 
 `momentum prompt` prints a short status such as `● FIN 401 41:27 · 4/6`. It
-reads a small cache and refreshes it at most once a minute, so it's fast and
-never slows down or breaks your prompt.
+reads a small cache and refreshes it at most every 15 minutes (`--max-age`),
+so it's fast and never slows down or breaks your prompt. Running time keeps
+counting locally between refreshes.
 
 ```sh
 # zsh (~/.zshrc)
